@@ -1,0 +1,87 @@
+"""极简 LLM 客户端（OpenAI 兼容协议）。
+
+设计原则：**LLM 是增强项，不是依赖项**。任何调用失败、超时、输出不合 schema，
+调用方都必须能回退到纯规则路径。所以这里只负责"尽力拿到一个符合键集合的 dict"，
+拿不到就抛 LLMUnavailable，由 workflow 层决定回退。
+
+不做的事：不做工具调用循环、不做多轮对话、不做流式。
+调研/计划/审核/复盘都是单轮结构化输出，多轮只会增加不确定性和成本。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+import requests
+from loguru import logger
+
+
+class LLMUnavailable(RuntimeError):
+    """未配置、网络失败、或输出不合 schema。调用方应回退规则路径。"""
+
+
+class LLM:
+    def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
+                 timeout: float = 60.0, temperature: float = 0.2) -> None:
+        self.base_url = (base_url or "").rstrip("/")
+        self.api_key = api_key or ""
+        self.model = model or ""
+        self.timeout = timeout
+        self.temperature = temperature
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url and self.api_key and self.model)
+
+    def chat(self, system: str, user: str, *, max_tokens: int = 1600) -> str:
+        if not self.configured:
+            raise LLMUnavailable("LLM 未配置（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）")
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        try:
+            r = requests.post(url, json=payload, timeout=self.timeout,
+                              headers={"Authorization": f"Bearer {self.api_key}"})
+            r.raise_for_status()
+            body = r.json()
+            return body["choices"][0]["message"]["content"] or ""
+        except Exception as e:
+            raise LLMUnavailable(f"LLM 调用失败: {type(e).__name__}: {str(e)[:160]}") from e
+
+    def chat_json(self, system: str, user: str, *, required: tuple[str, ...],
+                  max_tokens: int = 1600) -> dict:
+        """单轮结构化输出。校验必需键，缺任何一个都视为不可用（回退规则）。"""
+        raw = self.chat(system, user, max_tokens=max_tokens)
+        obj = _extract_json(raw)
+        if obj is None:
+            raise LLMUnavailable(f"LLM 输出不是 JSON: {raw[:160]!r}")
+        missing = [k for k in required if k not in obj]
+        if missing:
+            raise LLMUnavailable(f"LLM 输出缺键 {missing}: {raw[:160]!r}")
+        return obj
+
+
+def _extract_json(raw: str) -> dict | None:
+    """从可能带 ```json 围栏或前后废话的文本里抠出第一个 JSON 对象。"""
+    raw = raw.strip()
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S)
+    if m:
+        raw = m.group(1)
+    else:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        raw = raw[start:end + 1]
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None

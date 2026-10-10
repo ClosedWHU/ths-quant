@@ -1,0 +1,31 @@
+# 凭据与会话（绝不能进 git）
+var/
+.env
+.env.*
+!.env.example
+*.cookie*
+cookies.json
+browser-profile/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 数据缓存
+data_cache/
+*.parquet
+*.feather
+*.db
+*.sqlite3
+
+# 报告产物（根目录 report/，源码在 thsquant/report/）
+/report/
+
+# agent 运行时记忆（lessons/theses/paper_picks，用户相关，不提交）
+memory/

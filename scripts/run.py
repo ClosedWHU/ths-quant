@@ -1,0 +1,350 @@
+"""低频交易调度器。
+
+一天只醒两次（默认 09:35 开盘分析+交易、14:50 尾盘检查），其余时间睡觉。
+信号用**昨日及之前的收盘 bar** 计算、当日执行——杜绝未来函数，也符合低频定位。
+
+    python scripts/run.py --once                 # 跑一个周期（dry-run，不真下单）
+    python scripts/run.py --once --live          # 真下单（模拟盘）
+    python scripts/run.py --loop                 # 常驻，按时刻表醒
+    python scripts/run.py --loop --times 09:35,14:50
+
+每次醒来做：保活 → 快照 → 行情 → 信号 → 风控闸 → 执行 → 写报告。
+权益高点记在 var/state.json，供熔断算回撤。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import pandas as pd
+from loguru import logger
+
+from thsquant.config import load_settings
+from thsquant.data.market import MarketData
+from thsquant.risk.gate import RiskGate
+from thsquant.session.refresh import SessionManager
+from thsquant.strategy.rotation import RotationStrategy
+from thsquant.strategy.universe import build_universe, by_code, defensive_codes, risky_codes
+from thsquant.strategy.breadth import breadth_from_market
+from thsquant.agent.llm import LLM
+from thsquant.agent import workflow as agent_wf
+from thsquant.agent import memory as agent_mem
+from thsquant.agent import retro as agent_retro
+from thsquant.store import ledger
+from thsquant.report import builders as report_builders
+from thsquant.report.render import save_html as report_save_html
+
+STATE_PATH = Path("var/state.json")
+REPORT_DIR = Path("report")
+DEFAULT_TIMES = ("09:35", "14:50")
+
+
+def load_state() -> dict:
+    if STATE_PATH.exists():
+        try:
+            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"peak": 0.0}
+
+
+def save_state(st: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def is_trading_day(d: datetime) -> bool:
+    # 周末一定休市；节假日靠"当天没有新 bar"自然兜底（信号用昨日 bar，无 bar 就不动）
+    return d.weekday() < 5
+
+
+def build_history(md: MarketData, codes: list[str], start: str) -> pd.DataFrame:
+    frames = {}
+    for c in codes:
+        try:
+            df = md.daily(c, start=start)
+        except Exception as e:
+            logger.warning("{} 历史失败: {!r}", c, e)
+            continue
+        if df is not None and len(df):
+            frames[c] = df.set_index("date")["close"]
+    return pd.DataFrame(frames).sort_index()
+
+
+def run_cycle(*, live: bool, times_note: str) -> int:
+    s = load_settings()
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    md = MarketData()
+
+    # 1. 保活
+    sm = SessionManager(store_path=str(s.store_path), profile_dir=str(s.profile_dir),
+                        max_age_h=s.cookie_max_age_h, username=s.username,
+                        password=s.password, competition=s.competition, zjzh=s.zjzh)
+    rep = sm.ensure()
+    if not rep.ok:
+        logger.error("会话不可用: {} {}", rep.action, rep.detail)
+        return 1
+    client = sm.client()
+
+    # 2. 快照
+    snap = client.snapshot()
+    cash = snap["fund"].available
+    positions = snap["positions"]
+    equity = snap["equity"]     # 总资产(zzc)，含冻结资金与市值，别用 available+市值
+
+    # 3. 行情
+    universe = build_universe(include_hk_stocks=bool(s.risk_path("universe", "enable_hk_stocks", default=False)))
+    umap = by_code(universe)
+    prices: dict[str, float] = {}
+    for inst in universe:
+        try:
+            q = md.quote(inst.code)
+            if q and q.price > 0:
+                prices[inst.code] = q.price
+        except Exception as e:
+            logger.debug("行情 {} 失败 {!r}", inst.code, e)
+    # 持仓里可能有你手工买的、不在 universe 的标的，也要给价格（用于止损/市值）
+    for p in positions:
+        if p.code not in prices:
+            try:
+                q = md.quote(p.code)
+                if q and q.price > 0:
+                    prices[p.code] = q.price
+            except Exception:
+                prices[p.code] = p.cost_price
+
+    # 4. 信号（只用昨日及之前的收盘 bar）
+    hist = build_history(md, [i.code for i in universe], start="20220101")
+    strat = RotationStrategy(
+        k=int(s.risk_path("strategy", "k", default=3)),
+        mom_window=int(s.risk_path("strategy", "mom_window", default=20)),
+        risk_ma=int(s.risk_path("strategy", "risk_ma", default=20)),
+    )
+    if len(hist):
+        last_bar = hist.index[-1]
+        target = strat(last_bar, hist, {"drawdown": 0.0})
+    else:
+        logger.warning("无历史数据，本轮不产生信号")
+        target = {}
+    logger.info("信号(bar={}): {}", hist.index[-1].date() if len(hist) else "-",
+                {k: round(v, 3) for k, v in target.items()})
+
+    # 4b. 市场宽度（同日风控，不依赖历史）
+    breadth = breadth_from_market(md)
+    block_new = breadth.risky
+    logger.info("市场宽度: {}", breadth.describe())
+
+    # 4c. Agent workflow：调研 → 计划 → 审核。安全链单调收缩，LLM 只砍不增。
+    llm = LLM(base_url=s.llm_base_url, api_key=s.llm_api_key, model=s.llm_model)
+    # max_single 交给下游 gate 管（gate 才知道防御资产要豁免），workflow 不预截断
+    wf = agent_wf.AgentWorkflow(llm)
+    approved, audit = target, []
+    if target:
+        evidence = agent_wf.build_evidence(md, list(target.keys()))
+        findings = wf.research(evidence, breadth.describe())
+        planned, rationale = wf.plan(target, findings)
+        approved, audit = wf.review(planned, findings)
+        # 计划/审核产出落盘，供复盘与报告引用
+        agent_mem.write_plan(
+            f"# 计划 {datetime.now():%Y-%m-%d %H:%M}\n\n" + rationale + "\n\n" +
+            "".join(f"- {c} {w:.0%}\n" for c, w in approved.items()))
+        theses = "\n".join(f"- {c} {findings.get(c, {}).get('thesis', '')}"
+                           for c in approved)
+        agent_mem.write_theses(f"# 持仓逻辑 {datetime.now():%Y-%m-%d}\n\n{theses}\n")
+    logger.info("审核后权重: {}", {k: round(v, 3) for k, v in approved.items()} or "(空)")
+
+    # 5. 回撤（权益高点记在 state）
+    st = load_state()
+    peak = max(float(st.get("peak", 0.0)), equity)
+    drawdown = equity / peak - 1 if peak > 0 else 0.0
+
+    # 6. 风控闸（agent 输出也必须过这一道，且宽度退潮禁新开仓）
+    gate = RiskGate(s.risk, umap)
+    gr = gate.evaluate(equity=equity, cash=cash, positions=positions,
+                       prices=prices, target_weights=approved, drawdown=drawdown,
+                       block_new_buys=block_new)
+    logger.info("风控闸: {}", gr.summary())
+    for rj in gr.rejections:
+        logger.info("  拒绝/缩减: {}", rj)
+    for a in audit:
+        logger.info("  审核意见: {}", a)
+
+    # 7. 执行
+    executed, failed = [], []
+    for o in gr.orders:
+        if not live:
+            logger.info("[dry-run] {} {} {} 股 @ {:.3f}  ({})", o.side, o.code, o.shares, o.price, o.reason)
+            executed.append(o)
+            continue
+        rc = client.buy(o.code, o.shares, o.price) if o.side == "buy" \
+            else client.sell(o.code, o.shares, o.price)
+        if rc.ok:
+            executed.append(o)
+            logger.info("已提交 {} {} {} 股 @ {:.3f}: {}", o.side, o.code, o.shares, o.price, rc.msg)
+        else:
+            failed.append((o, rc))
+            logger.error("下单失败 {} {} {} 股: {} {}", o.side, o.code, o.shares, rc.code, rc.msg)
+
+    # 8. 更新权益高点 + 台账 + 报告
+    st["peak"] = peak
+    st["last_run"] = datetime.now().isoformat(timespec="seconds")
+    st["last_equity"] = equity
+    save_state(st)
+
+    # 台账持久化：权益曲线与成交，供周报/图表回放
+    ledger.append_equity({"date": datetime.now().strftime("%Y-%m-%d"), "equity": equity,
+                          "cash": cash, "market_value": snap["market_value"],
+                          "frozen": snap.get("frozen", 0.0), "drawdown": drawdown,
+                          "exposure": gr.exposure, "n_positions": len(positions)})
+    ledger.append_trades([
+        {"date": datetime.now().strftime("%Y-%m-%d"), "side": o.side, "code": o.code,
+         "shares": o.shares, "price": o.price, "fee": 0.0, "reason": o.reason,
+         "result": "live" if live else "dry-run"}
+        for o in executed
+    ])
+
+    lines = [
+        f"# 运行报告 {datetime.now():%Y-%m-%d %H:%M} ({times_note}, {'LIVE' if live else 'dry-run'})",
+        "",
+        f"- 权益 **{equity:,.2f}**（现金 {cash:,.2f} + 市值 {snap['market_value']:,.2f}）",
+        f"- 历史高点 {peak:,.2f}，当前回撤 {drawdown:.2%}，熔断乘子 ×{gr.multiplier}",
+        f"- 信号 bar={hist.index[-1].date() if len(hist) else '-'}: "
+        + (", ".join(f"{k} {v:.0%}" for k, v in target.items()) or "(空仓)"),
+        f"- 风控闸: {gr.summary()}",
+        "",
+        "## 指令",
+    ]
+    for o in gr.orders:
+        tag = "✅" if o in executed else "❌"
+        lines.append(f"- {tag} {o.side} {o.code} {o.shares} 股 @ {o.price:.3f} — {o.reason}")
+    if not gr.orders:
+        lines.append("- (本轮无指令)")
+    lines += ["", "## 持仓"]
+    for p in positions:
+        lines.append(f"- {p.code} {p.name} 余额{p.balance} 可用{p.available} "
+                     f"市值{p.market_value:,.2f} 盈亏{p.pnl_ratio:+.2%}")
+    if not positions:
+        lines.append("- (空仓)")
+    rpt = REPORT_DIR / f"{datetime.now():%Y%m%d-%H%M}.md"
+    rpt.write_text("\n".join(lines), encoding="utf-8")
+    logger.info("报告 -> {}", rpt)
+
+    # 日报 HTML（调研/计划/审核/复盘总结版 + 图表）
+    try:
+        html = report_builders.daily_html(
+            equity=equity, cash=cash, market_value=snap["market_value"],
+            frozen=snap.get("frozen", 0.0), drawdown=drawdown, peak=peak,
+            multiplier=gr.multiplier, breadth_desc=breadth.describe(),
+            signal=target, approved=approved, audit=audit,
+            orders=gr.orders, positions=positions, block_new=block_new)
+        hp = report_save_html(html, REPORT_DIR / f"daily-{datetime.now():%Y%m%d}.html")
+        logger.info("日报 -> {}", hp)
+    except Exception as e:
+        logger.warning("日报生成失败: {!r}", e)
+
+    # 9. 复盘：只在有持仓时沉淀教训（空仓无归因对象）
+    if positions:
+        theses = agent_mem.read_theses()
+        results = [
+            agent_retro.PositionResult(code=p.code, name=p.name, pnl_ratio=p.pnl_ratio,
+                                       thesis=_thesis_for(theses, p.code))
+            for p in positions
+        ]
+        agent_retro.run_retro_and_store(results, llm)
+
+    return 0 if not failed else 2
+
+
+def _thesis_for(theses: str, code: str) -> str:
+    for line in theses.splitlines():
+        if code in line:
+            return line.split(code, 1)[1].strip().lstrip("- ").strip()
+    return ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--once", action="store_true", help="只跑一个周期")
+    ap.add_argument("--loop", action="store_true", help="常驻按时刻表")
+    ap.add_argument("--live", action="store_true", help="真下单（模拟盘）")
+    ap.add_argument("--dry", action="store_true", help="强制 dry-run，覆盖 THS_LIVE")
+    ap.add_argument("--times", default=",".join(DEFAULT_TIMES), help="唤醒时刻，逗号分隔")
+    ap.add_argument("--weekly-time", default="15:30", help="周五收盘后生成周报的时刻")
+    args = ap.parse_args()
+
+    # live 总开关：.env 里 THS_LIVE=1 才真下单；--dry 可临时强制回 dry-run。
+    # 这样"是否真交易"是一个显式、可见、可随时关掉的开关，而不是靠记得加参数。
+    load_settings()
+    import os
+    live = (args.live or os.environ.get("THS_LIVE", "") == "1") and not args.dry
+    if live:
+        logger.warning("LIVE 模式：将真实提交委托到模拟盘")
+    else:
+        logger.info("dry-run 模式：只打印指令不下单（.env 设 THS_LIVE=1 或加 --live 开启真交易）")
+
+    times = [t.strip() for t in args.times.split(",") if t.strip()]
+    if not args.loop:
+        return run_cycle(live=live, times_note="once")
+
+    weekly_time = args.weekly_time
+    last_weekly_date = None
+    logger.info("低频调度启动，交易时刻 {}，周五周报 {}，模式={}",
+                times, weekly_time, "LIVE" if live else "dry-run")
+    while True:
+        now = datetime.now()
+        cyc_t = _day_times(times, now)
+        in_cycle = is_trading_day(now) and any(now >= t and now < t + timedelta(minutes=30) for t in cyc_t)
+        wt = now.replace(hour=int(weekly_time.split(':')[0]), minute=int(weekly_time.split(':')[1]),
+                         second=0, microsecond=0)
+        in_weekly = (now.weekday() == 4 and now >= wt and now < wt + timedelta(minutes=30)
+                     and last_weekly_date != now.date())
+
+        if in_cycle:
+            try:
+                run_cycle(live=live, times_note="scheduled")
+            except Exception as e:
+                logger.exception("周期异常: {!r}", e)
+        elif in_weekly:
+            try:
+                from thsquant.report.weekly import generate_weekly
+                generate_weekly(pdf=True)
+                last_weekly_date = now.date()
+            except Exception as e:
+                logger.exception("周报生成异常: {!r}", e)
+
+        wake = _next_wake_any(times, weekly_time, now)
+        sleep_s = (wake - datetime.now()).total_seconds()
+        logger.info("下次唤醒 {} ({:.1f} 分钟后)", wake, sleep_s / 60)
+        time.sleep(max(sleep_s, 5))
+
+
+def _day_times(times: list[str], now: datetime) -> list[datetime]:
+    return [now.replace(hour=int(t.split(':')[0]), minute=int(t.split(':')[1]),
+                        second=0, microsecond=0) for t in times]
+
+
+def _next_wake_any(times: list[str], weekly_time: str, now: datetime) -> datetime:
+    cands = _day_times(times, now)
+    wt = now.replace(hour=int(weekly_time.split(':')[0]), minute=int(weekly_time.split(':')[1]),
+                     second=0, microsecond=0)
+    if now.weekday() == 4:
+        cands.append(wt)
+    fut = [c for c in cands if c > now]
+    if fut:
+        return min(fut)
+    base = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    while not is_trading_day(base):
+        base += timedelta(days=1)
+    return _day_times(times, base)[0]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,96 @@
+# 风控与仓位约束。这一层是**硬约束**，Agent 的建议必须过这道闸，不可被 LLM 覆盖。
+#
+# 设计前提：一学期约 4 个月，目标 +20%。能赚 20% 的仓位结构同样能亏 15-20%，
+# 所以熔断线是这套系统里最重要的一个数字 —— 全自动系统最大的风险不是策略错，
+# 是策略错了没人管。
+
+capital:
+  initial: 1000000        # 初始模拟资金
+  target_return: 0.20     # 期末目标收益率（用于报告，不用于交易决策）
+  benchmark: "000300"     # 沪深300，跑赢它才算有 alpha
+
+position:
+  max_single_pct: 0.30        # 单票上限
+  max_sector_pct: 0.50        # 同板块合计上限
+  max_total_pct: 0.95         # 总仓位上限（留 5% 现金应对赎回费/滑点）
+  min_cash_pct: 0.05
+  min_order_amount: 100       # 一手
+  max_positions: 8            # 持仓只数上限，超过就摊薄到没有意义
+
+stop:
+  stock_stop_loss: -0.05      # 个股止损
+  stock_take_profit: 0.15     # 个股止盈（分批，不是一次清）
+  trail_activate: 0.08        # 浮盈超 8% 后启动移动止盈
+  trail_giveback: 0.04        # 从最高点回吐 4% 离场
+  hold_days_max: 10           # 最长持有天数，A股短线不谈恋爱
+
+circuit_breaker:
+  # 组合层面熔断。触发后 forced_pct 是允许保留的仓位，且 cooldown_days 内禁止开新仓。
+  level_1:
+    drawdown: -0.05
+    forced_total_pct: 0.60
+    cooldown_days: 1
+    note: "轻度回撤，降仓观察"
+  level_2:
+    drawdown: -0.08
+    forced_total_pct: 0.30
+    cooldown_days: 3
+    note: "触发熔断，停止开新仓并推送告警"
+  level_3:
+    drawdown: -0.12
+    forced_total_pct: 0.00
+    cooldown_days: 5
+    note: "清仓停机，等人工介入。保住本金优先于保住目标"
+
+trading:
+  # A股规则，回测与实盘必须一致，否则回测收益是假的
+  t_plus_1: true
+  price_limit_main: 0.10      # 主板涨跌停
+  price_limit_star: 0.20      # 创业板/科创板
+  price_limit_st: 0.05
+  commission_rate: 0.00025    # 万2.5
+  commission_min: 5.0         # 最低5元
+  stamp_duty_sell: 0.0005     # 印花税（仅卖出，2023年后万5）
+  transfer_fee: 0.00001         # 过户费
+  slippage_bps: 10            # 滑点（基点）
+  # 涨跌停不可成交：涨停买不进、跌停卖不出。回测必须模拟这一条，
+  # 否则打板类策略的回测收益会虚高到不可信。
+  no_fill_at_limit: true
+
+session:
+  # 交易时段（用于调度器）
+  morning_open: "09:30"
+  morning_close: "11:30"
+  afternoon_open: "13:00"
+  afternoon_close: "15:00"
+  rebalance_at: "14:50"       # 尾盘调仓，避免日内噪音
+  watch_interval_sec: 300     # 盘中盯盘间隔
+  review_at: "21:00"          # 盘后复盘
+
+# 低频调度：一天只醒这两次（开盘分析+交易、尾盘检查）。
+# 信号用昨日收盘 bar 计算、当日执行，无未来函数。
+schedule:
+  times: ["09:35", "14:50"]
+
+strategy:
+  # 回测扫描定下的默认值：月频在费用与动量衰减之间最平衡，别改回周频
+  k: 3
+  mom_window: 20
+  skip: 5
+  risk_ma: 20
+  rebalance_every: 20
+
+universe:
+  # 港股通个股已于 2026-10-10 用安全限价单验证（mkcode=9 深HK + 对应 gdzh，委托被接受并可撤）。
+  # 仍保留开关：出问题时可一键退回纯 ETF。
+  enable_hk_stocks: true
+  # 跨境/港股 ETF 已验证（mkcode=2/1 + 沪深股东账号），默认纳入
+  enable_cross_etf: true
+
+agent:
+  # LLM 只做研究员和复盘员，不做交易员
+  role: "researcher"          # researcher | reviewer | off
+  max_candidates: 20          # 每日最多分析多少只，控制 token 成本
+  require_reason: true        # 每个候选必须给出可写进报告的理由
+  # LLM 的输出只能通过 risk gate 才能变成订单，且单笔金额受 position 约束
+  llm_can_override_risk: false

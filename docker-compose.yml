@@ -1,0 +1,30 @@
+# 同花顺模拟炒股 Agent · 服务器部署
+#
+# 首次部署步骤：
+#   1. 在项目根目录准备 .env（填 THS_USERNAME/THS_PASSWORD，THS_LIVE 决定是否真交易）
+#   2. docker compose up -d
+#   3. 第一次登录（若滑块自动解失败）：
+#      docker compose run --rm -e THS_BROWSER_HEADLESS=0 app python scripts/login.py
+#      （headful 需要图形环境，服务器无显示时改在本地跑 login.py 后把 var/ 同步上来）
+#   4. docker compose logs -f app  看日志
+#
+# 注意：var/（cookie+浏览器 profile+台账）必须持久化，否则每次重启都要重新登录。
+
+services:
+  app:
+    build: .
+    image: ths-quant:latest
+    container_name: ths-quant
+    restart: unless-stopped
+    env_file:
+      - .env                              # 账号密码 / LLM / THS_LIVE / 比赛关键字等
+    volumes:
+      - ./var:/app/var
+      - ./memory:/app/memory
+      - ./report:/app/report
+      - ./data_cache:/app/data_cache
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
