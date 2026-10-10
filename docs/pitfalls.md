@@ -1,6 +1,6 @@
 # 踩坑与避坑指南
 
-按坑的严重程度排序，每个坑一句话 + 一句解法。都是真实踩过的，多数已写进测试锁死。
+按坑的严重程度排序，每个坑一句话 + 一句解法。都是真实踩过的，多数已经固化成测试。
 
 ## 致命坑（会直接亏钱或误判）
 
@@ -76,7 +76,7 @@ root 容器里跑 Chromium 必须 `--no-sandbox` + `--disable-dev-shm-usage`（`
 
 清华 apt/pip 镜像对数据中心 IP 返回 403。实测可用：apt 用阿里云 `mirrors.aliyun.com`，pip 用 `mirrors.aliyun.com/pypi`，Playwright 浏览器用 `cdn.npmmirror.com`，Docker registry 用 `docker.m.daocloud.io`。见 [operations.md](operations.md#镜像配置)。
 
-### 18. 别改回周频
+### 18. 不要改回周频
 
 周频费用翻倍（7 万+）且动量衰减更快。月频是费用与信号的最优平衡。见 [strategy-and-backtest.md](strategy-and-backtest.md)。
 

@@ -57,7 +57,7 @@ thsquant/
     breadth.py        市场宽度同日否决
     universe.py       可投资宇宙（含港股 ETF / 港股通）
   risk/
-    gate.py           下单前硬闸
+    gate.py           下单前风控闸
   agent/
     llm.py            OpenAI 兼容 LLM 客户端
     workflow.py       调研 → 计划 → 审核

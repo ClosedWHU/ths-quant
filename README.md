@@ -1,6 +1,6 @@
 # ths-quant
 
-同花顺模拟炒股 Agent 量化系统。针对课程投资模拟盘（初始资金 100 万）的全自动低频交易系统：登录、信号、风控、下单、报告一条龙。
+同花顺模拟炒股 Agent 量化系统。针对课程投资模拟盘（初始资金 100 万）的全自动低频交易系统，覆盖登录、信号、风控、下单、报告全流程。
 
 > **仅供学习研究，不构成任何投资建议。只接模拟盘，绝不接实盘。**
 
@@ -8,9 +8,9 @@
 
 一套跑在同花顺**网页版模拟炒股**上的迷你量化系统，几个关键设计：
 
-- **执行层是硬货**：绕过了同花顺的 Chameleon WAF、自研滑块（slicaptcha）、`trade.php` 资金账号绑定、`gddm` 配对，全程纯 HTTP 下单。
-- **LLM 不做交易员**：信号由可回测的规则层算，Agent 只做「调研 → 计划 → 审核 → 复盘」，且审核只能砍仓不能加仓。
-- **风控是代码**：止损、熔断、集中度、T+1 硬闸，LLM 不可覆盖。
+- **执行层自研**：绕过同花顺的 Chameleon WAF、滑块验证码（slicaptcha）、`trade.php` 资金账号绑定、`gddm` 配对，全程纯 HTTP 下单。
+- **LLM 不做交易员**：信号由可回测的规则层计算，Agent 只做「调研 → 计划 → 审核 → 复盘」，且审核只能减仓、不能加仓。
+- **风控由代码执行**：止损、熔断、集中度、T+1 限制都是硬性规则，LLM 不可覆盖。
 - **输出老师要的报告**：日报、周报、PDF、纸面荐股，自动生成。
 
 ## 特性
@@ -50,7 +50,7 @@ docker compose logs -f app
 | [architecture](docs/architecture.md) | 架构分层、安全链、目录结构 |
 | [reverse-engineering](docs/reverse-engineering.md) | 同花顺登录/交易接口逆向全过程 |
 | [pitfalls](docs/pitfalls.md) | 踩坑与避坑指南 |
-| [strategy-and-backtest](docs/strategy-and-backtest.md) | 策略、回测结论、成熟代码缝合取舍 |
+| [strategy-and-backtest](docs/strategy-and-backtest.md) | 策略、回测结论、第三方库取舍 |
 | [agent-workflow](docs/agent-workflow.md) | Agent 四段式 workflow 与纸面荐股 |
 | [reporting](docs/reporting.md) | 日报 / 周报 / PDF 报告 |
 | [operations](docs/operations.md) | 详细操作手册与 Docker 部署 |
@@ -63,7 +63,7 @@ thsquant/
   trade/      mncg cgiwt 交易客户端
   data/       行情（efinance 主源 + 腾讯/新浪兜底）
   strategy/   动量轮动 + 风控过滤 + 可投资宇宙
-  risk/       下单前硬闸
+  risk/       下单前风控闸
   agent/      LLM 调研/计划/审核/复盘 + 纸面荐股
   backtest/   回测引擎
   report/     日报/周报渲染
