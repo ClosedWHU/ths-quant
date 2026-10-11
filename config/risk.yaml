@@ -64,7 +64,7 @@ session:
   afternoon_open: "13:00"
   afternoon_close: "15:00"
   rebalance_at: "14:50"       # 尾盘调仓，避免日内噪音
-  watch_interval_sec: 300     # 盘中盯盘间隔
+  watch_interval_sec: 300     # 盘中兜底轮询间隔（秒）：只做止损/熔断/废单，不追信号
   review_at: "21:00"          # 盘后复盘
 
 # 低频调度：一天只醒这两次（开盘分析+交易、尾盘检查）。

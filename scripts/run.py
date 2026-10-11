@@ -29,6 +29,7 @@ from loguru import logger
 from thsquant.config import load_settings
 from thsquant.data.market import MarketData
 from thsquant.risk.gate import RiskGate
+from thsquant.risk.emergency import WATCH_CLOSE, WATCH_OPEN, compute_emergency
 from thsquant.session.refresh import SessionManager
 from thsquant.strategy.rotation import RotationStrategy
 from thsquant.strategy.universe import build_universe, by_code, defensive_codes, risky_codes
@@ -269,6 +270,70 @@ def _thesis_for(theses: str, code: str) -> str:
     return ""
 
 
+def watch_cycle(live: bool, times_note: str = "watch") -> int:
+    """盘中兜底轮询：只做止损/熔断/废单，不追信号、不开新仓。"""
+    s = load_settings()
+    md = MarketData()
+    universe = build_universe(include_hk_stocks=bool(s.risk_path("universe", "enable_hk_stocks", default=False)))
+    umap = by_code(universe)
+
+    sm = SessionManager(store_path=str(s.store_path), profile_dir=str(s.profile_dir),
+                        max_age_h=s.cookie_max_age_h, username=s.username,
+                        password=s.password, competition=s.competition, zjzh=s.zjzh)
+    rep = sm.ensure()
+    if not rep.ok:
+        logger.warning("watch 会话不可用: {} {}", rep.action, rep.detail)
+        return 1
+    client = sm.client()
+
+    snap = client.snapshot()
+    positions = snap["positions"]
+    equity = snap["equity"]
+    if not positions and not snap["orders"]:
+        return 0
+
+    prices: dict[str, float] = {}
+    for p in positions:
+        try:
+            q = md.quote(p.code)
+            if q and q.price > 0:
+                prices[p.code] = q.price
+        except Exception:
+            pass
+
+    st = load_state()
+    peak = max(float(st.get("peak", 0.0)), equity)
+    drawdown = equity / peak - 1 if peak > 0 else 0.0
+
+    em = compute_emergency(positions=positions, prices=prices, equity=equity,
+                           drawdown=drawdown, risk=s.risk, universe=umap,
+                           orders=snap["orders"])
+    if em.empty:
+        return 0
+
+    for r in em.reasons:
+        logger.warning("watch 兜底: {}", r)
+
+    for o in em.cancels:
+        if not live:
+            logger.info("[dry-run] watch 撤单 {} {}", o.code, o.contract_no)
+            continue
+        rc = client.cancel(o)
+        logger.info("watch 撤单 {} {}: {}", o.code, o.contract_no, "ok" if rc.ok else rc.msg)
+
+    for o in em.sells:
+        if not live:
+            logger.info("[dry-run] watch {} {} {} 股 @ {:.3f} ({})", o.side, o.code, o.shares, o.price, o.reason)
+            continue
+        rc = client.sell(o.code, o.shares, o.price)
+        if rc.ok:
+            logger.info("watch 已提交 {} {} {} 股 @ {:.3f}: {}", o.side, o.code, o.shares, o.price, rc.msg)
+        else:
+            logger.error("watch 卖出失败 {} {}: {} {}", o.code, o.shares, rc.code, rc.msg)
+
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -282,7 +347,7 @@ def main() -> int:
 
     # live 总开关：.env 里 THS_LIVE=1 才真下单；--dry 可临时强制回 dry-run。
     # 这样"是否真交易"是一个显式、可见、可随时关掉的开关，而不是靠记得加参数。
-    load_settings()
+    s = load_settings()
     import os
     live = (args.live or os.environ.get("THS_LIVE", "") == "1") and not args.dry
     if live:
@@ -295,17 +360,18 @@ def main() -> int:
         return run_cycle(live=live, times_note="once")
 
     weekly_time = args.weekly_time
+    watch_interval = int(s.risk_path("session", "watch_interval_sec", default=300))
     last_weekly_date = None
-    logger.info("低频调度启动，交易时刻 {}，周五周报 {}，模式={}",
-                times, weekly_time, "LIVE" if live else "dry-run")
+    logger.info("低频调度启动，交易时刻 {}，盘中兜底每 {}s 轮询，周五周报 {}，模式={}",
+                times, watch_interval, weekly_time, "LIVE" if live else "dry-run")
     while True:
         now = datetime.now()
         cyc_t = _day_times(times, now)
         in_cycle = is_trading_day(now) and any(now >= t and now < t + timedelta(minutes=30) for t in cyc_t)
-        wt = now.replace(hour=int(weekly_time.split(':')[0]), minute=int(weekly_time.split(':')[1]),
-                         second=0, microsecond=0)
+        wt = _parse_time(weekly_time, now)
         in_weekly = (now.weekday() == 4 and now >= wt and now < wt + timedelta(minutes=30)
                      and last_weekly_date != now.date())
+        in_watch = _in_trading_hours(now) and not in_cycle
 
         if in_cycle:
             try:
@@ -319,8 +385,13 @@ def main() -> int:
                 last_weekly_date = now.date()
             except Exception as e:
                 logger.exception("周报生成异常: {!r}", e)
+        elif in_watch:
+            try:
+                watch_cycle(live=live)
+            except Exception as e:
+                logger.exception("盘中兜底异常: {!r}", e)
 
-        wake = _next_wake_any(times, weekly_time, now)
+        wake = _next_wake(times, weekly_time, watch_interval, now)
         sleep_s = (wake - datetime.now()).total_seconds()
         logger.info("下次唤醒 {} ({:.1f} 分钟后)", wake, sleep_s / 60)
         time.sleep(max(sleep_s, 5))
@@ -331,19 +402,39 @@ def _day_times(times: list[str], now: datetime) -> list[datetime]:
                         second=0, microsecond=0) for t in times]
 
 
-def _next_wake_any(times: list[str], weekly_time: str, now: datetime) -> datetime:
-    cands = _day_times(times, now)
-    wt = now.replace(hour=int(weekly_time.split(':')[0]), minute=int(weekly_time.split(':')[1]),
-                     second=0, microsecond=0)
-    if now.weekday() == 4:
-        cands.append(wt)
-    fut = [c for c in cands if c > now]
-    if fut:
-        return min(fut)
-    base = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    while not is_trading_day(base):
+def _parse_time(hhmm: str, now: datetime) -> datetime:
+    hh, mm = hhmm.split(':')
+    return now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+
+
+def _in_trading_hours(now: datetime) -> bool:
+    """A 股交易时段（9:30-15:00，含午休；午休行情冻结，轮询无副作用）。"""
+    if now.weekday() >= 5:
+        return False
+    return WATCH_OPEN <= (now.hour, now.minute) < WATCH_CLOSE
+
+
+def _next_trading_open(now: datetime) -> datetime:
+    """下一个交易日开盘时刻（9:30）。"""
+    base = now.replace(hour=WATCH_OPEN[0], minute=WATCH_OPEN[1], second=0, microsecond=0)
+    if base <= now:
         base += timedelta(days=1)
-    return _day_times(times, base)[0]
+    while base.weekday() >= 5:
+        base += timedelta(days=1)
+    return base
+
+
+def _next_wake(times: list[str], weekly_time: str, watch_interval: int, now: datetime) -> datetime:
+    """下一个唤醒点 = min(全周期时刻, 周五周报, 盘中轮询/下个开盘)。"""
+    cands = list(_day_times(times, now))
+    if now.weekday() == 4:
+        cands.append(_parse_time(weekly_time, now))
+    if _in_trading_hours(now):
+        cands.append(now + timedelta(seconds=watch_interval))
+    else:
+        cands.append(_next_trading_open(now))
+    fut = [c for c in cands if c > now]
+    return min(fut) if fut else _next_trading_open(now)
 
 
 if __name__ == "__main__":
