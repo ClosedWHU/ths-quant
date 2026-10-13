@@ -21,6 +21,7 @@ from loguru import logger
 from ..data.market import MarketData
 from . import memory
 from .llm import LLM, LLMUnavailable
+from .style import STYLE
 
 # 规则级追涨检测阈值（不依赖 LLM 的第一道防线）
 CHASE_MOM = 0.10          # 20 日动量超 10% 且贴新高 → 追高
@@ -155,7 +156,7 @@ class AgentWorkflow:
             "输出 JSON：{\"findings\": {code: {\"bull_case\": str, \"bear_case\": str, "
             "\"chase\": bool, \"chase_reason\": str, \"event_risk\": bool, "
             "\"event_reason\": str, \"confidence\": 0~1, \"thesis\": str(≤30字), "
-            "\"action\": \"keep|trim|skip\"}}}。必须覆盖全部候选代码。"
+            "\"action\": \"keep|trim|skip\"}}}。必须覆盖全部候选代码。" + STYLE
         )
         try:
             obj = self.llm.chat_json(system, user, required=("findings",), max_tokens=6000)
@@ -201,7 +202,7 @@ class AgentWorkflow:
             "规则：(1) 只能使用候选集里的代码，不得新增；(2) 单个权重 ≤ "
             f"{self.max_single:.0%}；(3) 权重和 ≤ 1，剩余为现金；(4) chase=true 或 "
             "confidence 很低的标的多减仓或放弃；(5) 给出 rationale 说明每笔偏离基线的理由。"
-            "输出 JSON：{\"weights\": {code: float}, \"rationale\": str}。"
+            "输出 JSON：{\"weights\": {code: float}, \"rationale\": str}。" + STYLE
         )
         try:
             obj = self.llm_plan.chat_json(system, user, required=("weights", "rationale"),
@@ -245,7 +246,7 @@ class AgentWorkflow:
             "你是风控审核员。对计划权重逐项复核，权衡多空双方理由，只可下调或否决，"
             "不可上调或新增。重点拦两类：追涨杀跌（动量已大涨仍追）、事件驱动"
             "（利好已兑现/公告风险）。输出 JSON：{\"weights\": {code: float}, \"audit\": [str]}。"
-            "weights 只含你同意保留（可下调）的代码；audit 逐条写理由。"
+            "weights 只含你同意保留（可下调）的代码；audit 逐条写理由，每条 ≤60 字。" + STYLE
         )
         try:
             obj = self.llm_review.chat_json(system, user, required=("weights", "audit"),

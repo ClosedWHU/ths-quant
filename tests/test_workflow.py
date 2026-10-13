@@ -171,3 +171,32 @@ def test_retro_fallback_gives_lessons():
 
 def test_retro_no_positions():
     assert retro([], None) == []
+
+
+def test_clean_lesson_strips_hallucinated_dates():
+    """LLM 不知道今天几号，让它写日期只会得到幻觉日期，必须剥掉。"""
+    from thsquant.agent.retro import _clean_lesson
+    assert _clean_lesson("2026-06-22 511010急拉不追") == "511010急拉不追"
+    assert _clean_lesson("- 2026/6/22 教训内容") == "教训内容"
+    assert _clean_lesson("2026年10月13日：教训") == "教训"
+    assert _clean_lesson("正常教训不带日期") == "正常教训不带日期"
+
+
+def test_retro_cleans_llm_lesson_dates():
+    llm = _FakeLLM({"lessons": ["2026-06-22 急拉不追", " - 2026-01-01 第二条", ""]})
+    out = retro([PositionResult("511010", "国债ETF", 0.001, "避险")], llm)
+    assert out == ["急拉不追", "第二条"]
+
+
+def test_retro_stores_once_per_day(monkeypatch, tmp_path):
+    """同日两个周期的复盘几乎重复，只沉淀第一次，防止挤掉历史教训。"""
+    monkeypatch.chdir(tmp_path)
+    from thsquant.agent import retro as retro_mod
+    res = [PositionResult("600519", "茅台", -0.08, "追涨买入")]
+    retro_mod.run_retro_and_store(res, None)
+    p = tmp_path / "memory" / "lessons.md"
+    n1 = len(p.read_text(encoding="utf-8").splitlines())
+    assert n1 >= 1
+    retro_mod.run_retro_and_store(res, None)
+    n2 = len(p.read_text(encoding="utf-8").splitlines())
+    assert n2 == n1, "同日第二次复盘不应再追加"
