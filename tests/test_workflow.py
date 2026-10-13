@@ -35,6 +35,28 @@ def test_unconfigured_llm_raises():
         LLM().chat_json("s", "u", required=("x",))
 
 
+def test_chat_falls_back_to_reasoning_content(monkeypatch):
+    """推理型模型把 content 烧空、JSON 留在 reasoning_content 时，仍要能抠出来。
+
+    2026-10-13 实测：seintbe 网关的 deepseek-v4-pro 对真实 plan prompt 恒
+    finish=length、content=''，JSON 只在 reasoning_content 里。
+    """
+    from thsquant.agent import llm as llm_mod
+
+    class _R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {
+                "content": "",
+                "reasoning_content": '让我想想…… {"weights": {"A": 0.5}, "rationale": "x"}'}}]}
+
+    monkeypatch.setattr(llm_mod.requests, "post", lambda *a, **k: _R())
+    obj = llm_mod.LLM("http://x", "k", "m").chat_json("s", "u", required=("weights",))
+    assert obj["weights"] == {"A": 0.5}
+
+
 # ------------------------------------------------------------------ 追涨检测
 
 def _ev(mom20=0.0, pct_chg=0.0, off_high20=-0.1):

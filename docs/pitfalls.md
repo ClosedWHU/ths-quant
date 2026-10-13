@@ -91,3 +91,7 @@ root 容器里跑 Chromium 必须 `--no-sandbox` + `--disable-dev-shm-usage`（`
 ### 21. 港股数据源别用 stock_hk_hist
 
 `ak.stock_hk_hist` 是东财源会被拒，用 `ak.stock_hk_daily`（新浪）。港股实时走腾讯 `qt.gtimg.cn/q=hk00700`，字段布局与 A 股相同但成交量单位是股、成交额是元。
+
+### 22. 推理型模型会把 max_tokens 烧空，content 返回空串
+
+seintbe 网关实测：deepseek-v4-pro / gpt-5.5 对简单 prompt 正常，对真实 plan/review prompt 必进思考模式，`finish_reason=length`、`content=""`，JSON 只存在于 `reasoning_content`。2026-10-13 dry-run 里三个角色同时静默回退规则。两层修复：`llm.py` 的 `chat()` 在 content 为空时拿 `reasoning_content` 兜底（正则照样能抠 JSON）；选型时实测要认准 **finish=stop 且 content 完整**（qwen3.8-max / qwen3.7-max 稳，15-18s）。小 prompt 测通≠真实 prompt 测通，必须用真实长度的 prompt 验。

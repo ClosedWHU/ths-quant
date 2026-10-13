@@ -52,7 +52,11 @@ class LLM:
                               headers={"Authorization": f"Bearer {self.api_key}"})
             r.raise_for_status()
             body = r.json()
-            return body["choices"][0]["message"]["content"] or ""
+            msg = body["choices"][0]["message"] or {}
+            # 推理型模型（deepseek-v4-pro / gpt-5.5 等）可能把 max_tokens 烧在
+            # reasoning_content 上，content 返回空串而 JSON 藏在思考文本里——
+            # 拿 reasoning_content 兜底，_extract_json 照样能抠出来。
+            return msg.get("content") or msg.get("reasoning_content") or ""
         except Exception as e:
             raise LLMUnavailable(f"LLM 调用失败: {type(e).__name__}: {str(e)[:160]}") from e
 
