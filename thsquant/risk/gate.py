@@ -129,13 +129,17 @@ class RiskGate:
 
         # ---- 2. 目标市值，套上限 ----
         if block_new_buys:
-            # 市场宽度退潮：只允许止损卖出与持有，不允许任何新开仓/加仓。
-            # 把目标设为"当前持仓权重"，既不会触发加仓，也不会被误判成超配而强制清仓。
-            res.rejections.append("市场宽度退潮，禁新开仓")
-            target_weights = {
+            res.rejections.append("市场宽度退潮，禁新开风险仓")
+            held_weights = {
                 p.code: p.balance * prices.get(p.code, 0.0) / equity
                 for p in positions if prices.get(p.code, 0.0) > 0
             }
+            defensive_targets = {}
+            for code, w in target_weights.items():
+                inst = self.u.get(code)
+                if inst is not None and inst.category == "defensive":
+                    defensive_targets[code] = w
+            target_weights = {**held_weights, **defensive_targets}
         # 集中度上限（单票/类别）是为了限制**个股特质风险**。防御资产（货币/国债/黄金）
         # 几乎没有特质风险，risk-off 时本来就该允许满仓防御；套 30% 帽子会把
         # "100% 防御"砍成"30% 防御 + 70% 闲现金"，白白丢掉防御仓的收益。

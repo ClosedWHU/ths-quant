@@ -21,6 +21,8 @@
 
 LLM 任何一环失败/超时/输出不合 schema → 该环回退规则实现。**agent 是增强项，安全默认永远是纯规则。** 配置 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 即启用，不配则整套降级为规则。
 
+五个调用点可以分角色配模型（`LLM_MODEL_RESEARCH` / `_PLAN` / `_REVIEW` / `_RETRO` / `_PAPER`，不填回落 `LLM_MODEL`）。按推理强度分配：调研（多空对抗，最重）用最强模型；计划/审核（数值约束 + 对抗复核，输出被代码强制单调收缩，容错好）用快而稳的；复盘重文笔、周报文案纯装饰，用便宜的。原则是**只有调研值得为智力付费**，其余环节的幻觉后果都被代码封顶。
+
 ## 纸面荐股
 
 `agent/paper_picks.py`（`scripts/report.py --paper`）：agent 每周从 A 股蓝筹 + 港股通候选池按「动量 + RSI 不超买 + 板块强度」评分出 3-4 只，写 `memory/paper_picks.md`，LLM 配置时附 bull/bear 理由。

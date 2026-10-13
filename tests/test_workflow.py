@@ -120,6 +120,19 @@ def test_fallback_research_returns_rules():
     assert findings["600519"]["chase"] is True
 
 
+def test_roles_can_use_separate_llms():
+    """plan/review 可各自指定模型实例（不同职责配不同模型），未指定回落主 llm。"""
+    research = _FakeLLM({"findings": {}})
+    plan_llm = _FakeLLM({"weights": {"600519": 0.2}, "rationale": "plan"})
+    review_llm = _FakeLLM({"weights": {"600519": 0.1}, "audit": ["a"]})
+    wf = AgentWorkflow(research, llm_plan=plan_llm, llm_review=review_llm)
+    assert wf.llm is research and wf.llm_plan is plan_llm and wf.llm_review is review_llm
+    w, r = wf.plan({"600519": 0.5}, {})
+    assert w == {"600519": 0.2} and r == "plan"
+    approved, audit = wf.review({"600519": 0.2}, {})
+    assert approved["600519"] == pytest.approx(0.1) and audit == ["a"]
+
+
 # ------------------------------------------------------------------ 宽度 / 复盘
 
 def test_breadth_risky_detection():

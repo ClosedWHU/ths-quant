@@ -118,8 +118,12 @@ class AgentWorkflow:
     workflow 只负责追涨/事件否决与再分配，仓位上限一律交给下游 gate。
     """
 
-    def __init__(self, llm: LLM | None = None, *, max_single: float = 1.0) -> None:
+    def __init__(self, llm: LLM | None = None, *, max_single: float = 1.0,
+                 llm_plan: LLM | None = None, llm_review: LLM | None = None) -> None:
         self.llm = llm or LLM()
+        # 分角色模型：plan/review 可各自指定，未指定回落主 llm（research 用）
+        self.llm_plan = llm_plan or self.llm
+        self.llm_review = llm_review or self.llm
         self.max_single = max_single
 
     # ------------------------------------------------------------ 调研
@@ -183,7 +187,7 @@ class AgentWorkflow:
     def plan(self, baseline: dict[str, float], findings: dict[str, dict]) -> tuple[dict, str]:
         """计划：在规则候选集内再分配/放弃。LLM 只被允许缩小或倾斜，不能新增。"""
         baseline = _clamp_weights(baseline, set(baseline), self.max_single)
-        if not self.llm.configured:
+        if not self.llm_plan.configured:
             return baseline, "规则基线（无 LLM 计划）"
 
         lines = []
@@ -200,8 +204,8 @@ class AgentWorkflow:
             "输出 JSON：{\"weights\": {code: float}, \"rationale\": str}。"
         )
         try:
-            obj = self.llm.chat_json(system, user, required=("weights", "rationale"),
-                                     max_tokens=800)
+            obj = self.llm_plan.chat_json(system, user, required=("weights", "rationale"),
+                                          max_tokens=800)
             w = _clamp_weights(obj.get("weights") or {}, set(baseline), self.max_single)
             if not w:  # LLM 全砍空视为异常，回退基线
                 return baseline, "LLM 计划为空，回退规则基线"
@@ -227,7 +231,7 @@ class AgentWorkflow:
                 approved[c] = approved[c] * 0.5
                 audit.append(f"{c} 事件风险+低置信，规则砍半：{f.get('event_reason','')}")
 
-        if not self.llm.configured:
+        if not self.llm_review.configured:
             return approved, audit
 
         lines = []
@@ -244,8 +248,8 @@ class AgentWorkflow:
             "weights 只含你同意保留（可下调）的代码；audit 逐条写理由。"
         )
         try:
-            obj = self.llm.chat_json(system, user, required=("weights", "audit"),
-                                     max_tokens=800)
+            obj = self.llm_review.chat_json(system, user, required=("weights", "audit"),
+                                            max_tokens=800)
             rev = obj.get("weights") or {}
             # 单调约束：approved ≤ planned，且只能比 planned 更小
             for c, w in rev.items():

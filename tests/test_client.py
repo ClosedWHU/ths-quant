@@ -319,6 +319,36 @@ def test_sell_clamps_to_can_buy_at_market_price():
     assert f.sent("tradestock")[-1]["amount"] == "300"
 
 
+def test_market_sell_crosses_the_bid():
+    """市价卖单挂"买一价减两个 tick"的可成交限价。
+
+    2026-10-13 教训：按最新价挂的调仓卖单在弱市 35 分钟不成交，被兜底撤单，
+    结果只成交了买单腿。卖出是风控动作，成交确定性优先。
+    """
+    c, f = _client({"quote": {"errorcode": 0, "result": {"data": {
+        "st_price": "140.850", "canbuy": "0", "mkcode": "2",
+        "mrjw1": "140.838", "mrsl1": "10", "mcjw1": "140.851", "mcsl1": "5"}}}})
+    r = c.sell("511010", 3300)
+    assert r.ok
+    assert f.sent("tradestock")[-1]["price"] == "140.836", "买一 140.838 - 2 tick"
+
+
+def test_market_sell_without_book_falls_back_to_discount():
+    """无盘口（买一价为 0）时按最新价下浮 0.3% 保底。"""
+    c, f = _client({"quote": {"errorcode": 0, "result": {"data": {
+        "st_price": "11.30", "canbuy": "0", "mkcode": "2"}}}})
+    r = c.sell("000001", 500)
+    assert r.ok
+    assert f.sent("tradestock")[-1]["price"] == "11.266"
+
+
+def test_explicit_sell_price_is_respected():
+    """显式传价不对手价化——验证脚本/测试要能精确控价。"""
+    c, f = _client()
+    c.sell("600519", 100, price=1500.0)
+    assert f.sent("tradestock")[-1]["price"] == "1500.000"
+
+
 def test_dry_run_sends_nothing():
     c, f = _client(dry_run=True)
     r = c.buy("600519", 100)
@@ -498,6 +528,27 @@ def test_position_tolerates_garbage_fields():
                         "d_2147": "", "d_3616": ""})
     assert p.balance == 0 and p.available == 0
     assert p.market_value == pytest.approx(1234.50), "带千分位逗号也要能解析"
+
+
+def test_position_parse_competition_ambiguous_fields():
+    from thsquant.trade.models import Position
+    p = Position.parse({
+        "d_2102": "511010", "d_2103": "国债ETF", "d_2117": "6700", "d_2121": "6700",
+        "d_2122": "140.817", "d_2124": "140.818", "d_2125": "943480.600",
+        "d_2147": "9.240", "d_2164": "6700", "d_3616": "0.001",
+    })
+    assert p.market_value == pytest.approx(943480.600)
+    assert p.current_price == pytest.approx(140.818)
+    assert p.pnl_ratio == pytest.approx(0.00001, abs=1e-9)
+
+
+def test_position_falls_back_to_computed_market_value():
+    from thsquant.trade.models import Position
+    p = Position.parse({
+        "d_2102": "511010", "d_2117": "6700", "d_2121": "6700",
+        "d_2122": "140.817", "d_2124": "140.818", "d_2164": "6700",
+    })
+    assert p.market_value == pytest.approx(6700 * 140.818)
 
 
 def test_order_cancellable_edge_cases():

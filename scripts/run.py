@@ -29,7 +29,7 @@ from loguru import logger
 from thsquant.config import load_settings
 from thsquant.data.market import MarketData
 from thsquant.risk.gate import RiskGate
-from thsquant.risk.emergency import WATCH_CLOSE, WATCH_OPEN, compute_emergency
+from thsquant.risk.emergency import WATCH_CLOSE, WATCH_OPEN, compute_emergency, reprice_key
 from thsquant.session.refresh import SessionManager
 from thsquant.strategy.rotation import RotationStrategy
 from thsquant.strategy.universe import build_universe, by_code, defensive_codes, risky_codes
@@ -79,6 +79,79 @@ def build_history(md: MarketData, codes: list[str], start: str) -> pd.DataFrame:
     return pd.DataFrame(frames).sort_index()
 
 
+def history_close_time(now: datetime, codes: list[str]) -> datetime:
+    if any(len(c.strip()) == 5 and c.strip().isdigit() for c in codes):
+        return now.replace(hour=16, minute=10, second=0, microsecond=0)
+    return now.replace(hour=15, minute=5, second=0, microsecond=0)
+
+
+def drop_incomplete_bar(hist: pd.DataFrame, codes: list[str],
+                        now: datetime | None = None) -> pd.DataFrame:
+    if hist.empty:
+        return hist
+    now = now or datetime.now()
+    last = pd.Timestamp(hist.index[-1])
+    if last.date() != now.date():
+        return hist
+    if now < history_close_time(now, codes):
+        return hist.iloc[:-1]
+    return hist
+
+
+def wait_for_available_cash(client, amount: float, timeout: float = 30.0,
+                            interval: float = 2.0) -> float:
+    deadline = time.monotonic() + timeout
+    latest = -1.0
+    while True:
+        try:
+            latest = client.fund().available
+        except Exception as e:
+            logger.warning("查询可用资金失败: {!r}", e)
+            return -1.0
+        if latest >= amount:
+            return latest
+        if time.monotonic() >= deadline:
+            return latest
+        time.sleep(interval)
+
+
+def lot_down(shares: float) -> int:
+    return int(shares // 100) * 100
+
+
+def infer_trade_fees(client, executed: list, cash_before: float) -> dict[int, float]:
+    fees = {i: 0.0 for i in range(len(executed))}
+    if not executed:
+        return fees
+    try:
+        time.sleep(2.0)
+        post = client.snapshot()
+    except Exception as e:
+        logger.warning("费用回查失败: {!r}", e)
+        return fees
+
+    codes = {o.code for o in executed}
+    if any(o.cancellable and o.code in codes for o in post["orders"]):
+        logger.warning("存在未终态委托，本轮不推断费用")
+        return fees
+
+    expected = cash_before
+    for o in executed:
+        notional = o.shares * o.price
+        expected += notional if o.side == "sell" else -notional
+    total_fee = expected - post["fund"].available
+    if total_fee <= 0:
+        return fees
+
+    notionals = [max(o.shares * o.price, 0.0) for o in executed]
+    denom = sum(notionals)
+    if denom <= 0:
+        return fees
+    for i, notional in enumerate(notionals):
+        fees[i] = total_fee * notional / denom
+    return fees
+
+
 def run_cycle(*, live: bool, times_note: str) -> int:
     s = load_settings()
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -121,12 +194,17 @@ def run_cycle(*, live: bool, times_note: str) -> int:
             except Exception:
                 prices[p.code] = p.cost_price
 
-    # 4. 信号（只用昨日及之前的收盘 bar）
+    # 4. 信号（只用已收盘 bar）
     hist = build_history(md, [i.code for i in universe], start="20220101")
+    hist = drop_incomplete_bar(hist, [i.code for i in universe])
     strat = RotationStrategy(
         k=int(s.risk_path("strategy", "k", default=3)),
+        kd=int(s.risk_path("strategy", "kd", default=2)),
         mom_window=int(s.risk_path("strategy", "mom_window", default=20)),
+        skip=int(s.risk_path("strategy", "skip", default=5)),
         risk_ma=int(s.risk_path("strategy", "risk_ma", default=20)),
+        defensive_rsi_filter=bool(s.risk_path("strategy", "defensive_rsi_filter", default=False)),
+        defensive_top_weight=float(s.risk_path("strategy", "defensive_top_weight", default=0.8)),
     )
     if len(hist):
         last_bar = hist.index[-1]
@@ -143,9 +221,13 @@ def run_cycle(*, live: bool, times_note: str) -> int:
     logger.info("市场宽度: {}", breadth.describe())
 
     # 4c. Agent workflow：调研 → 计划 → 审核。安全链单调收缩，LLM 只砍不增。
-    llm = LLM(base_url=s.llm_base_url, api_key=s.llm_api_key, model=s.llm_model)
+    def _llm(role: str) -> LLM:
+        return LLM(base_url=s.llm_base_url, api_key=s.llm_api_key,
+                   model=s.llm_model_for(role))
+
     # max_single 交给下游 gate 管（gate 才知道防御资产要豁免），workflow 不预截断
-    wf = agent_wf.AgentWorkflow(llm)
+    wf = agent_wf.AgentWorkflow(_llm("research"), llm_plan=_llm("plan"),
+                                llm_review=_llm("review"))
     approved, audit = target, []
     if target:
         evidence = agent_wf.build_evidence(md, list(target.keys()))
@@ -184,14 +266,30 @@ def run_cycle(*, live: bool, times_note: str) -> int:
             logger.info("[dry-run] {} {} {} 股 @ {:.3f}  ({})", o.side, o.code, o.shares, o.price, o.reason)
             executed.append(o)
             continue
+        if o.side == "buy" and o.price > 0:
+            required = o.shares * o.price * 1.002
+            available = wait_for_available_cash(client, required)
+            if available >= 0:
+                affordable = lot_down(available / (o.price * 1.002))
+                if affordable < o.shares:
+                    logger.warning("可用资金不足，{} 买入从 {} 股缩到 {} 股", o.code, o.shares, affordable)
+                    o.shares = affordable
+            if o.shares <= 0:
+                logger.error("跳过买入 {}：等待资金后仍不足一手", o.code)
+                failed.append((o, None))
+                continue
+        # 卖单不传价：client 按买一价减两 tick 挂可成交限价（2026-10-13 教训：
+        # 按最新价挂的卖单在弱市 35 分钟没成交，被兜底撤单，只成交了买单腿）
         rc = client.buy(o.code, o.shares, o.price) if o.side == "buy" \
-            else client.sell(o.code, o.shares, o.price)
+            else client.sell(o.code, o.shares)
         if rc.ok:
             executed.append(o)
             logger.info("已提交 {} {} {} 股 @ {:.3f}: {}", o.side, o.code, o.shares, o.price, rc.msg)
         else:
             failed.append((o, rc))
             logger.error("下单失败 {} {} {} 股: {} {}", o.side, o.code, o.shares, rc.code, rc.msg)
+
+    fees = infer_trade_fees(client, executed, cash) if live else {}
 
     # 8. 更新权益高点 + 台账 + 报告
     st["peak"] = peak
@@ -206,9 +304,9 @@ def run_cycle(*, live: bool, times_note: str) -> int:
                           "exposure": gr.exposure, "n_positions": len(positions)})
     ledger.append_trades([
         {"date": datetime.now().strftime("%Y-%m-%d"), "side": o.side, "code": o.code,
-         "shares": o.shares, "price": o.price, "fee": 0.0, "reason": o.reason,
+         "shares": o.shares, "price": o.price, "fee": fees.get(i, 0.0), "reason": o.reason,
          "result": "live" if live else "dry-run"}
-        for o in executed
+        for i, o in enumerate(executed)
     ])
 
     lines = [
@@ -258,7 +356,7 @@ def run_cycle(*, live: bool, times_note: str) -> int:
                                        thesis=_thesis_for(theses, p.code))
             for p in positions
         ]
-        agent_retro.run_retro_and_store(results, llm)
+        agent_retro.run_retro_and_store(results, _llm("retro"))
 
     return 0 if not failed else 2
 
@@ -305,9 +403,16 @@ def watch_cycle(live: bool, times_note: str = "watch") -> int:
     peak = max(float(st.get("peak", 0.0)), equity)
     drawdown = equity / peak - 1 if peak > 0 else 0.0
 
+    # 卖单重报次数按天记账（var/state.json），防止撤了重报→又不成交→无限循环
+    today = datetime.now().strftime("%Y%m%d")
+    rp = st.get("reprice") or {}
+    if rp.get("date") != today:
+        rp = {"date": today, "counts": {}}
+    counts: dict = rp.setdefault("counts", {})
+
     em = compute_emergency(positions=positions, prices=prices, equity=equity,
                            drawdown=drawdown, risk=s.risk, universe=umap,
-                           orders=snap["orders"])
+                           orders=snap["orders"], reprice_counts=counts)
     if em.empty:
         return 0
 
@@ -321,15 +426,40 @@ def watch_cycle(live: bool, times_note: str = "watch") -> int:
         rc = client.cancel(o)
         logger.info("watch 撤单 {} {}: {}", o.code, o.contract_no, "ok" if rc.ok else rc.msg)
 
+    for o in em.reprices:
+        key = reprice_key(o)
+        if not live:
+            counts[key] = counts.get(key, 0) + 1
+            logger.info("[dry-run] watch 重报卖单 {} {} 股（撤 {}）", o.code, o.amount, o.contract_no)
+            continue
+        rc = client.cancel(o)
+        if not rc.ok:
+            logger.error("watch 重报撤单失败 {} {}: {} {}", o.code, o.contract_no, rc.code, rc.msg)
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        time.sleep(3)                       # 等撤单解冻到账再重报
+        rc = client.sell(o.code, o.amount)  # 不传价：按对手价挂可成交限价
+        if not rc.ok:
+            time.sleep(5)
+            rc = client.sell(o.code, o.amount)
+        if rc.ok:
+            logger.info("watch 重报卖单已提交 {} {} 股: {}", o.code, o.amount, rc.msg)
+        else:
+            logger.error("watch 重报卖单失败 {} {}: {} {}", o.code, o.amount, rc.code, rc.msg)
+
     for o in em.sells:
         if not live:
             logger.info("[dry-run] watch {} {} {} 股 @ {:.3f} ({})", o.side, o.code, o.shares, o.price, o.reason)
             continue
-        rc = client.sell(o.code, o.shares, o.price)
+        rc = client.sell(o.code, o.shares)  # 可成交限价，止损/熔断必须出去
         if rc.ok:
-            logger.info("watch 已提交 {} {} {} 股 @ {:.3f}: {}", o.side, o.code, o.shares, o.price, rc.msg)
+            logger.info("watch 已提交 {} {} {} 股: {}", o.side, o.code, o.shares, rc.msg)
         else:
             logger.error("watch 卖出失败 {} {}: {} {}", o.code, o.shares, rc.code, rc.msg)
+
+    if em.reprices:
+        st["reprice"] = rp
+        save_state(st)
 
     return 0
 
@@ -362,22 +492,26 @@ def main() -> int:
     weekly_time = args.weekly_time
     watch_interval = int(s.risk_path("session", "watch_interval_sec", default=300))
     last_weekly_date = None
+    last_cycle_key = None
     logger.info("低频调度启动，交易时刻 {}，盘中兜底每 {}s 轮询，周五周报 {}，模式={}",
                 times, watch_interval, weekly_time, "LIVE" if live else "dry-run")
     while True:
         now = datetime.now()
-        cyc_t = _day_times(times, now)
-        in_cycle = is_trading_day(now) and any(now >= t and now < t + timedelta(minutes=30) for t in cyc_t)
+        active_cycle = _active_cycle_time(times, now) if is_trading_day(now) else None
+        in_cycle = active_cycle is not None
         wt = _parse_time(weekly_time, now)
         in_weekly = (now.weekday() == 4 and now >= wt and now < wt + timedelta(minutes=30)
                      and last_weekly_date != now.date())
         in_watch = _in_trading_hours(now) and not in_cycle
 
         if in_cycle:
-            try:
-                run_cycle(live=live, times_note="scheduled")
-            except Exception as e:
-                logger.exception("周期异常: {!r}", e)
+            cycle_key = (now.date(), active_cycle.strftime("%H:%M"))
+            if last_cycle_key != cycle_key:
+                last_cycle_key = cycle_key
+                try:
+                    run_cycle(live=live, times_note="scheduled")
+                except Exception as e:
+                    logger.exception("周期异常: {!r}", e)
         elif in_weekly:
             try:
                 from thsquant.report.weekly import generate_weekly
@@ -400,6 +534,14 @@ def main() -> int:
 def _day_times(times: list[str], now: datetime) -> list[datetime]:
     return [now.replace(hour=int(t.split(':')[0]), minute=int(t.split(':')[1]),
                         second=0, microsecond=0) for t in times]
+
+
+def _active_cycle_time(times: list[str], now: datetime,
+                       window_minutes: int = 30) -> datetime | None:
+    for t in _day_times(times, now):
+        if t <= now < t + timedelta(minutes=window_minutes):
+            return t
+    return None
 
 
 def _parse_time(hhmm: str, now: datetime) -> datetime:

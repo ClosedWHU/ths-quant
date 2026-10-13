@@ -6,10 +6,11 @@ Cfu4536/ths_simulated_API 与本仓库 2026-10 的匿名探测（返回 -1011 �
 
     d_2102 证券代码      d_2103 证券名称      d_2106 股东账号
     d_2108 市场类型      d_2109 委托类别      d_2105 委托状态
-    d_2117 股票余额      d_2121 可用余额      d_2122 成本价/现价
-    d_2126 委托数量      d_2127 委托价格      d_2135 合同编号
-    d_2139 委托日期      d_2140 委托时间      d_2147 浮动盈亏
-    d_2164 市值          d_2167 市场代码      d_3616 盈亏比例
+    d_2117 股票余额      d_2121 可用余额      d_2122 成本价
+    d_2124 现价          d_2125 持仓市值      d_2126 委托数量
+    d_2127 委托价格      d_2135 合同编号      d_2139 委托日期
+    d_2140 委托时间      d_2147 浮动盈亏      d_2164 市值/余额（接口口径不一）
+    d_2167 市场代码      d_3616 盈亏比例（可能为小数，也可能为百分数）
     kyje   可用金额
 """
 
@@ -99,21 +100,27 @@ class Position:
     pnl: float
     pnl_ratio: float
     mktype: str = ""
+    current_price: float = 0.0
 
     @staticmethod
     def parse(d: dict) -> "Position":
+        balance = _i(d.get("d_2117"))
+        cost_price = _f(d.get("d_2122"))
+        current_price = _f(d.get("d_2124"))
+        pnl = _f(d.get("d_2147"))
         return Position(
             code=str(d.get("d_2102", "")),
             name=str(d.get("d_2103", "")),
             gdzh=str(d.get("d_2106", "")),
             mkcode=str(d.get("d_2167", "")),
-            balance=_i(d.get("d_2117")),
+            balance=balance,
             available=_i(d.get("d_2121")),
-            market_value=_f(d.get("d_2164")),
-            cost_price=_f(d.get("d_2122")),
-            pnl=_f(d.get("d_2147")),
-            pnl_ratio=_f(d.get("d_3616")),
+            market_value=_parse_market_value(d, balance, cost_price, current_price),
+            cost_price=cost_price,
+            pnl=pnl,
+            pnl_ratio=_parse_pnl_ratio(d, balance, cost_price, current_price, pnl),
             mktype=str(d.get("d_2108", "")),
+            current_price=current_price,
         )
 
 
@@ -208,3 +215,35 @@ def _i(v) -> int:
         return int(float(str(v).replace(",", "").strip() or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _parse_market_value(d: dict, balance: int, cost_price: float,
+                        current_price: float) -> float:
+    candidates = [v for v in (_f(d.get("d_2125")), _f(d.get("d_2164"))) if v > 0]
+    if current_price > 0:
+        computed = balance * current_price
+        candidates.append(computed)
+        if candidates:
+            return min(candidates, key=lambda v: abs(v - computed))
+    if candidates:
+        return candidates[0]
+    if cost_price > 0:
+        return balance * cost_price
+    return 0.0
+
+
+def _parse_pnl_ratio(d: dict, balance: int, cost_price: float,
+                     current_price: float, pnl: float) -> float:
+    raw = _f(d.get("d_3616"))
+    cost_value = balance * cost_price
+    computed: float | None = None
+    if cost_value > 0 and pnl:
+        computed = pnl / cost_value
+    elif current_price > 0 and cost_price > 0:
+        computed = current_price / cost_price - 1.0
+
+    if computed is None:
+        return raw / 100.0 if abs(raw) > 1.0 else raw
+    if raw:
+        return raw if abs(raw - computed) <= abs(raw / 100.0 - computed) else raw / 100.0
+    return computed

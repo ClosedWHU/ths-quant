@@ -24,6 +24,7 @@ import re as _re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -32,6 +33,7 @@ from loguru import logger
 
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data_cache"
 REALTIME_TTL_S = 10.0
+TENCENT_DAILY_COUNT = 2000
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36")
@@ -198,16 +200,21 @@ class MarketData:
             mem = self._daily_mem.get((code, adjust, start, end))
         if mem is not None:
             return mem
-        cached = _load_df(path) if use_cache else None
+        cached, cached_path = _load_cache(path) if use_cache else (None, None)
 
-        if cached is not None and len(cached) and _cache_fresh(cached["date"].max()):
+        if (cached is not None and len(cached)
+                and _cache_fresh(cached["date"].max(), cached_path, code)):
             out = _slice(cached, start, end)
             with self._lock:
                 self._daily_mem[(code, adjust, start, end)] = out
             return out
         need_from = start
         if cached is not None and len(cached):
-            need_from = (cached["date"].max() + pd.Timedelta(days=1)).strftime("%Y%m%d")
+            last_date = pd.Timestamp(cached["date"].max()).normalize()
+            if _cache_incomplete(cached_path, last_date, code):
+                need_from = last_date.strftime("%Y%m%d")
+            else:
+                need_from = (last_date + pd.Timedelta(days=1)).strftime("%Y%m%d")
 
         fresh = _norm(self._fetcher.history(code, beg=need_from, end=end, klt=KLT_DAILY,
                                              adjust=adjust), _HIST_MAP)
@@ -281,20 +288,53 @@ def is_etf(code: str) -> bool:
     return code.strip().startswith(_ETF_PREFIXES)
 
 
-def _cache_fresh(last: pd.Timestamp) -> bool:
+def _now() -> pd.Timestamp:
+    return pd.Timestamp(datetime.now())
+
+
+def _market_close(date: pd.Timestamp | datetime, code: str) -> pd.Timestamp:
+    d = pd.Timestamp(date).normalize()
+    c = str(code).strip()
+    if len(c) == 5 and c.isdigit():
+        return d.replace(hour=16, minute=10)
+    return d.replace(hour=15, minute=5)
+
+
+def _cache_mtime(path: Path | None) -> pd.Timestamp | None:
+    if path is None or not path.exists():
+        return None
+    return pd.Timestamp(datetime.fromtimestamp(path.stat().st_mtime))
+
+
+def _cache_complete(path: Path | None, last: pd.Timestamp, code: str) -> bool:
+    close = _market_close(last, code)
+    now = _now()
+    if now < close:
+        return False
+    mtime = _cache_mtime(path)
+    return mtime is None or mtime >= close
+
+
+def _cache_incomplete(path: Path | None, last: pd.Timestamp, code: str) -> bool:
+    return not _cache_complete(path, last, code)
+
+
+def _cache_fresh(last: pd.Timestamp, path: Path | None = None, code: str = "") -> bool:
     """日线缓存是否还新鲜。
 
     不能简单比 last >= today：周末和节假日 today 不是交易日，最新一根 K 线是
     上一个工作日的，那样会每次调用都重新拉网络（回测里每只股票调一次就灾难了）。
     """
-    now = pd.Timestamp.now()
+    if not _cache_complete(path, pd.Timestamp(last), code):
+        return False
+    now = _now()
     today = now.normalize()
     last = pd.Timestamp(last).normalize()
     if last >= today:
         return True
-    if now.weekday() >= 5:  # 周六/周日：回退到本周五
+    if now.weekday() >= 5:
         return last >= today - pd.Timedelta(days=now.weekday() - 4)
-    if now.time() < pd.Timestamp("09:30").time():  # 工作日开盘前：昨日即最新
+    if now.time() < pd.Timestamp("09:30").time():
         return last >= today - pd.Timedelta(days=1)
     return False
 
@@ -318,15 +358,16 @@ def _save_df(df: pd.DataFrame, path: Path) -> None:
         df.to_pickle(path.with_suffix(".pkl"))
 
 
-def _load_df(path: Path) -> pd.DataFrame | None:
+def _load_cache(path: Path) -> tuple[pd.DataFrame | None, Path | None]:
     for p in (path, path.with_suffix(".pkl")):
         if not p.exists():
             continue
         try:
-            return pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_pickle(p)
+            df = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_pickle(p)
+            return df, p
         except Exception as e:
             logger.warning("读缓存失败 {}: {!r}", p, e)
-    return None
+    return None, None
 
 
 class _DefaultFetcher:
@@ -431,6 +472,14 @@ class _DefaultFetcher:
         return ef.stock.get_realtime_quotes()
 
     def history(self, code: str, beg: str, end: str, klt: int, adjust: str) -> pd.DataFrame:
+        if klt == KLT_DAILY and adjust in ("qfq", "hfq"):
+            try:
+                df = self._tencent_history(code, adjust, beg=beg)
+                if len(df):
+                    return df
+            except Exception as e:
+                logger.debug("tencent history {} 失败，回退 efinance: {!r}", code, e)
+
         import efinance as ef
         fqt = {"qfq": 1, "hfq": 2, "none": 0}.get(adjust, 1)
         try:
@@ -438,6 +487,35 @@ class _DefaultFetcher:
         except Exception as e:
             logger.debug("efinance history {} 失败，回退新浪: {!r}", code, e)
             return self._sina_history(code, adjust)
+
+    def _tencent_history(self, code: str, adjust: str, beg: str = "",
+                         count: int = TENCENT_DAILY_COUNT) -> pd.DataFrame:
+        import requests
+        pfx = self._prefix(code)
+        symbol = f"{pfx}{code}"
+        url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+               f"?param={symbol},day,,,{count},{adjust}")
+        r = requests.get(url, timeout=15, headers={"User-Agent": _UA})
+        r.raise_for_status()
+        payload = r.json()
+        data = ((payload.get("data") or {}).get(symbol) or {})
+        rows = data.get(f"{adjust}day") or data.get("day") or []
+        records = []
+        for row in rows:
+            if len(row) < 6:
+                continue
+            records.append({
+                "日期": row[0], "开盘": row[1], "收盘": row[2], "最高": row[3],
+                "最低": row[4], "成交量": row[5], "股票代码": code,
+            })
+        if not records:
+            raise LookupError(f"tencent history {code} 无数据")
+        if beg:
+            first = pd.to_datetime(records[0]["日期"], errors="coerce")
+            beg_dt = pd.to_datetime(beg, errors="coerce")
+            if pd.notna(beg_dt) and pd.notna(first) and first > beg_dt and len(records) >= count:
+                raise LookupError(f"tencent history {code} 仅回到 {first.date()}，早于 {beg}")
+        return pd.DataFrame(records)
 
     def _sina_history(self, code: str, adjust: str) -> pd.DataFrame:
         """东财被拒时的日线兜底。港股/ETF/股票三套接口。
@@ -455,7 +533,9 @@ class _DefaultFetcher:
             adj = {"qfq": "qfq", "hfq": "hfq"}.get(adjust, "")
             df = ak.stock_zh_a_daily(symbol=f"{pfx}{code}", adjust=adj or None)
         df = df.rename(columns={"open": "开盘", "close": "收盘", "high": "最高",
-                                "low": "最低", "volume": "成交量", "date": "日期"})
+                                 "low": "最低", "volume": "成交量", "date": "日期"})
+        if pfx != "hk" and "成交量" in df.columns:
+            df["成交量"] = pd.to_numeric(df["成交量"], errors="coerce") / 100.0
         df["股票代码"] = code
         return df
 

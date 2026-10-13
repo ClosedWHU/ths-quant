@@ -312,7 +312,11 @@ class ThsClient:
 
     def sell(self, code: str, amount: int, price: float | None = None,
              *, mkcode: str = "", gdzh: str = "") -> Receipt:
-        """卖出。amount 超过可用余额时由调用方负责截断（这里不改，避免掩盖风控错误）。"""
+        """卖出。amount 超过可用余额时由调用方负责截断（这里不改，避免掩盖风控错误）。
+
+        price=None 时做成可成交限价（买一价减两个 tick，见 _marketable_sell_px）；
+        策略路径一律传 None——卖出必须优先保证成交。显式 price 只留给验证脚本。
+        """
         return self._trade(CMD_SELL, code, amount, price, "卖出", mkcode, gdzh)
 
     def _fallback_mkcode(self, code: str) -> str:
@@ -321,6 +325,26 @@ class ThsClient:
         实测（2026-10-10 安全限价单验证）：沪A/沪ETF=2、深A/深ETF=1、港股通=9(深HK)。
         """
         return {"SH": "2", "SZ": "1", "BJ": ":", "HK": "9"}.get(market_of(code), "")
+
+    #: A股/ETF 最小报价变动
+    TICK = 0.001
+
+    @classmethod
+    def _marketable_sell_px(cls, q: Quote, px: float) -> float:
+        """市价卖单的可成交限价：买一价减两个 tick；无盘口时按参考价打折。
+
+        教训（2026-10-13）：511010 的调仓卖单按行情快照的最新价 140.839 挂出，
+        弱市里价格下行，限价始终高于买盘，挂了 35 分钟没成交，被盘中兜底当废单
+        撤掉；而买单腿（缩到 500 股）却成交了——只买不卖，仓位卡死在九成债券。
+        卖出是风控动作，成交确定性优先于几个 bp 的价格改善：限价打在买一价下方
+        两个 tick，按撮合规则仍以买一价（或更优）成交，两个 tick 只是深度保险。
+        """
+        if q.ok and q.bid_prices:
+            bid1 = float(q.bid_prices[0] or 0.0)
+            if bid1 > 0:
+                return round(max(bid1 - 2 * cls.TICK, bid1 * 0.99), 3)
+        # 无盘口（柜台行情禁用/跌停无买盘）：参考价下浮 0.3%，宁可让价也要出去
+        return round(px * 0.997, 3) if px > 0 else px
 
     def _trade(self, cmd: str, code: str, amount: int, price: float | None, label: str,
                mkcode_ov: str = "", gdzh_ov: str = "") -> Receipt:
@@ -343,6 +367,10 @@ class ThsClient:
                     raw={})
         if px <= 0:
             return Receipt(ok=False, code=-3, msg=f"{label} {code} 价格非法 {px}", raw={})
+
+        # 市价卖单必须做成"可成交限价"：挂最新价在弱市会一直不成交（见 _marketable_sell_px）
+        if cmd == CMD_SELL and not price:
+            px = self._marketable_sell_px(q, px)
 
         # (mkcode, gdzh) 必须是 gddm 下拉框里配对的一对。
         mkcode = mkcode_ov or (q.mkcode if q.ok else self._fallback_mkcode(code))

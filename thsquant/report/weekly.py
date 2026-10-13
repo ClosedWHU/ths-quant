@@ -20,7 +20,8 @@ OUT = Path("report")
 def generate_paper(md: MarketData | None = None, llm: LLM | None = None) -> None:
     s = load_settings()
     md = md or MarketData()
-    llm = llm or LLM(base_url=s.llm_base_url, api_key=s.llm_api_key, model=s.llm_model)
+    llm = llm or LLM(base_url=s.llm_base_url, api_key=s.llm_api_key,
+                     model=s.llm_model_for("paper"))
     track = paper_picks.track_previous(md)
     if track:
         Path("memory/paper_last_week.md").write_text(track, encoding="utf-8")

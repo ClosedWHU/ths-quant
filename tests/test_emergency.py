@@ -134,3 +134,63 @@ def test_empty_when_no_positions_or_orders():
 def test_sells_only_never_buys():
     e = em(positions=[pos("600519", cost=10.0)], prices={"600519": 9.0})
     assert all(o.side == "sell" for o in e.sells), "兜底轮询只能卖不能买"
+
+
+# ------------------------------------------------------------------ 卖单重报
+
+def sell_order(contract_no, date, time, code="600519", status="已报", amount=100):
+    return Order(contract_no=contract_no, date=date, time=time, code=code, name=code,
+                 side="卖出", price=10.0, amount=amount, status=status)
+
+
+def test_pending_sell_repriced_after_10min():
+    """卖单挂 10 分钟没成交 → 撤了按对手价重报，而不是干等废单清理。"""
+    now = datetime(2026, 10, 10, 9, 46, 0)
+    e = em(orders=[sell_order("1", "20261010", "09:35:00")], now=now, positions=[], prices={})
+    assert [o.contract_no for o in e.reprices] == ["1"]
+    assert not e.cancels
+    assert not e.empty
+
+
+def test_fresh_sell_not_repriced():
+    now = datetime(2026, 10, 10, 9, 40, 0)
+    e = em(orders=[sell_order("1", "20261010", "09:35:00")], now=now, positions=[], prices={})
+    assert not e.reprices and not e.cancels
+
+
+def test_buy_orders_never_repriced():
+    now = datetime(2026, 10, 10, 9, 46, 0)
+    e = em(orders=[order("1", "20261010", "09:35:00")], now=now, positions=[], prices={})
+    assert not e.reprices, "买单不追价，超时走废单清理"
+
+
+def test_reprice_exhausted_falls_back_to_stale_cancel():
+    now = datetime(2026, 10, 10, 11, 0, 0)          # 挂 2h，早已过废单线
+    e = em(orders=[sell_order("1", "20261010", "09:00:00")], now=now, positions=[], prices={},
+           reprice_counts={"20261010|600519": 2})
+    assert not e.reprices, "当日重报额度用完不再重报"
+    assert [x.contract_no for x in e.cancels] == ["1"], "改走废单清理，释放冻结"
+
+
+def test_partial_fill_sell_not_repriced():
+    """部成的单不能按全量重报——柜台查不到已成数量，会超卖。"""
+    now = datetime(2026, 10, 10, 9, 46, 0)
+    e = em(orders=[sell_order("1", "20261010", "09:35:00", status="部成")],
+           now=now, positions=[], prices={})
+    assert not e.reprices
+
+
+def test_partial_fill_sell_still_stale_cancelled():
+    now = datetime(2026, 10, 10, 11, 0, 0)
+    e = em(orders=[sell_order("1", "20261010", "09:00:00", status="部成")],
+           now=now, positions=[], prices={})
+    assert [x.contract_no for x in e.cancels] == ["1"], "部成可撤剩余部分"
+
+
+def test_reprice_counts_are_per_day_and_code():
+    now = datetime(2026, 10, 10, 9, 46, 0)
+    e = em(orders=[sell_order("1", "20261010", "09:35:00"),
+                   sell_order("2", "20261010", "09:35:00", code="511010")],
+           now=now, positions=[], prices={},
+           reprice_counts={"20261010|511010": 1})
+    assert [o.contract_no for o in e.reprices] == ["1", "2"], "未达上限(2次)都还可重报"

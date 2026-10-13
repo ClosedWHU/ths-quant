@@ -41,6 +41,7 @@ python -m pytest tests/ -q
 | `THS_GDZH_SH` / `THS_GDZH_SZ` | 股东账号（空仓时无法自动发现才需要） |
 | `THS_LIVE` | `1` 真交易（模拟盘），`0` dry-run |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 启用 agent 研判（不配则纯规则） |
+| `LLM_MODEL_RESEARCH` / `_PLAN` / `_REVIEW` / `_RETRO` / `_PAPER` | 分角色模型覆盖，不填回落 `LLM_MODEL` |
 | `THS_BROWSER_CHANNEL` | `chrome` 本地系统 Chrome；空 = Playwright 自带 Chromium |
 | `THS_BROWSER_HEADLESS` / `THS_BROWSER_NO_SANDBOX` | 浏览器 headless / 无沙箱开关 |
 
@@ -64,13 +65,14 @@ python scripts/run.py --loop --times 09:35,14:50
 python scripts/run.py --weekly-time 15:30 # 周五收盘后生成周报的时刻
 ```
 
-兜底轮询的三类处置（见 `thsquant/risk/emergency.py`）：
+兜底轮询的四类处置（见 `thsquant/risk/emergency.py`）：
 
 - **个股止损**：实时价相对成本价浮亏 ≤ `stock_stop_loss`（默认 -5%）→ 卖出可用股。
 - **熔断降仓**：组合回撤越过 `circuit_breaker` 档位 → 等比减到 `forced_total_pct`。
-- **废单清理**：挂单超过 `STALE_ORDER_SECONDS`（默认 30 分钟）未成交 → 撤销释放冻结资金。
+- **卖单重报**：卖单挂超 10 分钟未成交 → 撤销后按对手价（买一减两 tick）重报，每天每标的最多 2 次。卖出一律挂可成交限价——2026-10-13 的教训：按最新价挂的调仓卖单在弱市 35 分钟没成交，被当废单撤掉，结果只成交了买单腿。
+- **废单清理**：其余挂单超过 `STALE_ORDER_SECONDS`（默认 30 分钟）未成交 → 撤销释放冻结资金。部成的卖单不自动重报（柜台查不到已成数量，重报全量会超卖），只走这里撤剩余。
 
-三者都**只卖不买**。权益高点记在 `var/state.json` 供熔断算回撤。
+全部**只卖不买**。权益高点与当日重报次数记在 `var/state.json`。
 
 ## Docker 部署（服务器 7×24）
 

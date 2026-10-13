@@ -43,6 +43,10 @@ def _env(key: str, default: str = "") -> str:
     return os.environ.get(key, default) or default
 
 
+#: agent 层的 LLM 角色，对应环境变量 LLM_MODEL_<ROLE>（未设置回落 LLM_MODEL）
+LLM_ROLES = ("research", "plan", "review", "retro", "paper")
+
+
 @dataclass
 class Settings:
     # 凭据
@@ -61,6 +65,10 @@ class Settings:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    # 分角色模型覆盖（research/plan/review/retro/paper），未设置的角色回落 llm_model。
+    # 角色职责与推理强度：research(多空对抗调研,最重) > review(对抗审核) ≈ plan(权重再分配)
+    # > retro(复盘教训,重文笔) > paper(周报荐股文案,纯装饰)。
+    llm_models: dict[str, str] = field(default_factory=dict)
 
     # 路径
     root: Path = ROOT
@@ -75,6 +83,10 @@ class Settings:
     @property
     def has_llm(self) -> bool:
         return bool(self.llm_api_key and self.llm_base_url)
+
+    def llm_model_for(self, role: str) -> str:
+        """按角色取模型名，未单独配置的角色回落默认 llm_model。"""
+        return self.llm_models.get(role) or self.llm_model
 
     def risk_path(self, *keys: str, default: Any = None) -> Any:
         """按路径取风控参数，如 risk_path('stop', 'stock_stop_loss')。"""
@@ -113,6 +125,8 @@ def load_settings() -> Settings:
         llm_base_url=_env("LLM_BASE_URL"),
         llm_api_key=_env("LLM_API_KEY"),
         llm_model=_env("LLM_MODEL", "deepseek-chat"),
+        llm_models={r: _env(f"LLM_MODEL_{r.upper()}")
+                    for r in LLM_ROLES if _env(f"LLM_MODEL_{r.upper()}")},
         risk=risk,
     )
 

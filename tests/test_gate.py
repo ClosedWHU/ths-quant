@@ -155,6 +155,27 @@ def test_risky_still_capped():
 def test_unknown_code_rejected_not_crash():
     g = RiskGate(RISK, U)
     gr = g.evaluate(equity=1_000_000, cash=1_000_000, positions=[],
-                    prices=prices(), target_weights={"999999": 0.3}, drawdown=0.0)
+                     prices=prices(), target_weights={"999999": 0.3}, drawdown=0.0)
     assert not gr.orders
     assert any("999999" in r for r in gr.rejections)
+
+
+def test_block_new_buys_blocks_risky_only():
+    g = RiskGate(RISK, U)
+    gr = g.evaluate(equity=1_000_000, cash=1_000_000, positions=[],
+                    prices={"510300": 4.0}, target_weights={"510300": 0.3},
+                    drawdown=0.0, block_new_buys=True)
+    assert not gr.orders
+    assert any("禁新开风险仓" in r for r in gr.rejections)
+
+
+def test_block_new_buys_allows_defensive_rebalance():
+    g = RiskGate(RISK, U)
+    gr = g.evaluate(
+        equity=1_000_000, cash=60_000,
+        positions=[pos("511010", balance=6700, available=6700, cost=140.0)],
+        prices={"511010": 140.0, "511880": 100.0},
+        target_weights={"511010": 0.5, "511880": 0.5},
+        drawdown=0.0, block_new_buys=True)
+    assert any(o.side == "sell" and o.code == "511010" for o in gr.orders)
+    assert any(o.side == "buy" and o.code == "511880" for o in gr.orders)

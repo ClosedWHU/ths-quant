@@ -75,9 +75,12 @@ schedule:
 strategy:
   # 回测扫描定下的默认值：月频在费用与动量衰减之间最平衡，不要改回周频
   k: 3
+  kd: 2
   mom_window: 20
   skip: 5
   risk_ma: 20
+  defensive_rsi_filter: false
+  defensive_top_weight: 0.8
   rebalance_every: 20
 
 universe:

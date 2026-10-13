@@ -81,6 +81,7 @@ class RotationStrategy:
     anchor: str = ANCHOR
     k: int = 3                    # 风险资产持有只数
     kd: int = 2                   # 防御资产持有只数（黄金+国债，别全押货币）
+    defensive_top_weight: float = 0.8
     mom_window: int = 20          # 动量回看窗口
     skip: int = 5                 # 跳过最近 N 天，减弱短期反转
     risk_ma: int = 20             # 风控均线
@@ -93,6 +94,7 @@ class RotationStrategy:
     # （2021-26 全区间 -12.9%，近期 +66.6%），默认关。
     use_macd: bool = False     # 风控改为 MACD DIF>DEA（趋势向上），替代 MA20
     use_rsi: bool = True       # 动量候选里剔除 RSI 超买（减少追涨）
+    defensive_rsi_filter: bool = False
     rsi_max: float = 70.0
     rsi_period: int = 24
 
@@ -124,7 +126,8 @@ class RotationStrategy:
         except Exception:
             return False
 
-    def _momentum(self, hist: pd.DataFrame, codes: list[str]) -> pd.Series:
+    def _momentum(self, hist: pd.DataFrame, codes: list[str], *,
+                  apply_rsi: bool = True) -> pd.Series:
         out = {}
         for c in codes:
             if c not in hist.columns:
@@ -136,7 +139,7 @@ class RotationStrategy:
             start = s.iloc[-1 - self.skip - self.mom_window]
             if start <= 0:
                 continue
-            if self._rsi_overbought(s):
+            if apply_rsi and self._rsi_overbought(s):
                 continue
             out[c] = end / start - 1.0
         return pd.Series(out, dtype=float)
@@ -152,7 +155,7 @@ class RotationStrategy:
         if total <= 0:
             return {}
 
-        mom = self._momentum(hist, pool)
+        mom = self._momentum(hist, pool, apply_rsi=on or self.defensive_rsi_filter)
         if mom.empty:
             return {}
         # 只持有正动量；全负则空仓（risk-on 但全线走弱时不硬接刀）
@@ -160,8 +163,20 @@ class RotationStrategy:
         picks = list(mom.index[:k])
         if not picks:
             return {}
-        w = total / len(picks)
-        return {c: w for c in picks}
+        if on:
+            w = total / len(picks)
+            return {c: w for c in picks}
+        weights = self._defensive_weights(len(picks), total)
+        return {c: w for c, w in zip(picks, weights) if w > 1e-9}
+
+    def _defensive_weights(self, n: int, total: float) -> list[float]:
+        if n <= 0:
+            return []
+        if n == 1:
+            return [total]
+        top = max(0.0, min(1.0, self.defensive_top_weight))
+        rest = (1.0 - top) / (n - 1)
+        return [total * top] + [total * rest] * (n - 1)
 
 
 def describe(regime_series: pd.Series) -> str:
