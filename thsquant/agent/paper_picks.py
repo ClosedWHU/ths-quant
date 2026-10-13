@@ -75,7 +75,7 @@ def generate(md: MarketData, llm: LLM | None = None, *, top_n: int = 4) -> list[
         system = ("你是投研助理。为以下纸面荐股各写一条 ≤20字 的 bull 理由和一条 bear 风险，"
                   "只做研究，不下单。输出 JSON：{\"picks\": {code: {\"bull\": str, \"bear\": str}}}。")
         try:
-            obj = llm.chat_json(system, table, required=("picks",), max_tokens=700)
+            obj = llm.chat_json(system, table, required=("picks",), max_tokens=3000)
             detail = obj.get("picks") or {}
         except LLMUnavailable:
             detail = {}

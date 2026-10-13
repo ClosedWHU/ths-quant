@@ -94,4 +94,9 @@ root 容器里跑 Chromium 必须 `--no-sandbox` + `--disable-dev-shm-usage`（`
 
 ### 22. 推理型模型会把 max_tokens 烧空，content 返回空串
 
-seintbe 网关实测：deepseek-v4-pro / gpt-5.5 对简单 prompt 正常，对真实 plan/review prompt 必进思考模式，`finish_reason=length`、`content=""`，JSON 只存在于 `reasoning_content`。2026-10-13 dry-run 里三个角色同时静默回退规则。两层修复：`llm.py` 的 `chat()` 在 content 为空时拿 `reasoning_content` 兜底（正则照样能抠 JSON）；选型时实测要认准 **finish=stop 且 content 完整**（qwen3.8-max / qwen3.7-max 稳，15-18s）。小 prompt 测通≠真实 prompt 测通，必须用真实长度的 prompt 验。
+seintbe 网关实测：deepseek-v4-pro / gpt-5.5 对简单 prompt 正常，对真实 plan/review prompt 必进思考模式，`finish_reason=length`、`content=""`，JSON 只存在于 `reasoning_content`。2026-10-13 dry-run 里三个角色同时静默回退规则。修复分两层：
+
+- **预算给足**（配额近乎免费）：max_tokens 一律 3000-6000、超时 120s。实测 4000 预算下 deepseek-v4-pro 想完再答（finish=stop，思考 3855 字 + content 完整 JSON，34s）；但 gpt-5.5 烧穿 4000 仍不止（思考 7316 字，无底洞，弃用）。预算能救"适度思考型"，救不了"无限思考型"。
+- **客户端兜底**：`llm.py` 的 `chat()` content 为空时拿 `reasoning_content` 抠 JSON；content 有值则推理过程直接丢弃，只取结果。
+
+选型认准 **finish=stop 且 content 完整**（qwen3.8-max 约 17s 最稳）。小 prompt 测通≠真实 prompt 测通，必须用真实长度的 prompt + 真实预算验。

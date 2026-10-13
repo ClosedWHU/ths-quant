@@ -6,6 +6,11 @@
 
 不做的事：不做工具调用循环、不做多轮对话、不做流式。
 调研/计划/审核/复盘都是单轮结构化输出，多轮只会增加不确定性和成本。
+
+预算策略：网关配额近乎免费，max_tokens 一律给足（4000-6000）——推理型模型
+思考烧穿预算会导致 content 空串（见坑 #22）；预算给足让它"想完再答"，
+content 优先返回、reasoning_content 只做兜底，推理过程不进结果。
+超时 120s 封顶（实测思考充分的 deepseek-v4-pro 约 34s、qwen3.8-max 约 17s）。
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ class LLMUnavailable(RuntimeError):
 
 class LLM:
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
-                 timeout: float = 60.0, temperature: float = 0.2) -> None:
+                 timeout: float = 120.0, temperature: float = 0.2) -> None:
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
@@ -34,7 +39,7 @@ class LLM:
     def configured(self) -> bool:
         return bool(self.base_url and self.api_key and self.model)
 
-    def chat(self, system: str, user: str, *, max_tokens: int = 1600) -> str:
+    def chat(self, system: str, user: str, *, max_tokens: int = 4000) -> str:
         if not self.configured:
             raise LLMUnavailable("LLM 未配置（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）")
         url = f"{self.base_url}/chat/completions"
@@ -61,7 +66,7 @@ class LLM:
             raise LLMUnavailable(f"LLM 调用失败: {type(e).__name__}: {str(e)[:160]}") from e
 
     def chat_json(self, system: str, user: str, *, required: tuple[str, ...],
-                  max_tokens: int = 1600) -> dict:
+                  max_tokens: int = 4000) -> dict:
         """单轮结构化输出。校验必需键，缺任何一个都视为不可用（回退规则）。"""
         raw = self.chat(system, user, max_tokens=max_tokens)
         obj = _extract_json(raw)

@@ -50,7 +50,7 @@ def retro(results: list[PositionResult], llm: LLM | None = None) -> list[str]:
         "不要写空话（如'注意风险'）。输出 JSON：{\"lessons\": [str]}。"
     )
     try:
-        obj = llm.chat_json(system, rows, required=("lessons",), max_tokens=500)
+        obj = llm.chat_json(system, rows, required=("lessons",), max_tokens=3000)
         ll = [s for s in (obj.get("lessons") or []) if isinstance(s, str) and s.strip()]
         return rule_lessons + ll[:3]
     except LLMUnavailable as e:

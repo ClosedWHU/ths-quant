@@ -158,7 +158,7 @@ class AgentWorkflow:
             "\"action\": \"keep|trim|skip\"}}}。必须覆盖全部候选代码。"
         )
         try:
-            obj = self.llm.chat_json(system, user, required=("findings",), max_tokens=1600)
+            obj = self.llm.chat_json(system, user, required=("findings",), max_tokens=6000)
             findings = obj.get("findings") or {}
             merged = {}
             for e in evidence:
@@ -205,7 +205,7 @@ class AgentWorkflow:
         )
         try:
             obj = self.llm_plan.chat_json(system, user, required=("weights", "rationale"),
-                                          max_tokens=800)
+                                          max_tokens=4000)
             w = _clamp_weights(obj.get("weights") or {}, set(baseline), self.max_single)
             if not w:  # LLM 全砍空视为异常，回退基线
                 return baseline, "LLM 计划为空，回退规则基线"
@@ -249,7 +249,7 @@ class AgentWorkflow:
         )
         try:
             obj = self.llm_review.chat_json(system, user, required=("weights", "audit"),
-                                            max_tokens=800)
+                                            max_tokens=4000)
             rev = obj.get("weights") or {}
             # 单调约束：approved ≤ planned，且只能比 planned 更小
             for c, w in rev.items():
