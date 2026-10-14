@@ -41,6 +41,7 @@ from thsquant.agent.llm import LLM
 from thsquant.agent import workflow as agent_wf
 from thsquant.agent import memory as agent_mem
 from thsquant.agent import retro as agent_retro
+from thsquant.agent import decisions as agent_dec
 from thsquant.store import ledger
 from thsquant.report import builders as report_builders
 from thsquant.report.render import save_html as report_save_html
@@ -287,6 +288,7 @@ def run_cycle(*, live: bool, times_note: str) -> int:
     wf = agent_wf.AgentWorkflow(_llm("research"), llm_plan=_llm("plan"),
                                 llm_review=_llm("review"))
     approved, audit = target, []
+    planned, findings = target, {}
     if target:
         evidence = agent_wf.build_evidence(md, list(target.keys()))
         findings = wf.research(evidence, breadth.describe())
@@ -316,6 +318,15 @@ def run_cycle(*, live: bool, times_note: str) -> int:
         logger.info("  拒绝/缩减: {}", rj)
     for a in audit:
         logger.info("  审核意见: {}", a)
+
+    # 6b. 决策台账：记录安全链每次收缩，T+5 自动结算——否决层质量可量化
+    try:
+        agent_dec.record(target=target, planned=planned, approved=approved,
+                         findings=findings, prices=prices,
+                         names={i.code: i.name for i in universe},
+                         audit=audit, gate_rejections=gr.rejections)
+    except Exception as e:
+        logger.warning("决策台账记录失败: {!r}", e)
 
     # 7. 执行
     executed, failed = [], []
@@ -437,6 +448,15 @@ def run_cycle(*, live: bool, times_note: str) -> int:
             for p in positions
         ]
         agent_retro.run_retro_and_store(results, _llm("retro"))
+
+    # 9b. 决策结算：满 T+5 交易日的决策补上真实后果，更新否决质量统计
+    try:
+        n_settled = agent_dec.settle(md)
+        if n_settled:
+            agent_dec.write_stats()
+            logger.info("决策结算 {} 条 -> memory/decision_stats.md", n_settled)
+    except Exception as e:
+        logger.warning("决策结算失败: {!r}", e)
 
     return 0 if not failed else 2
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from loguru import logger
 
 from ..data.market import MarketData
+from . import decisions
 from . import memory
 from .llm import LLM, LLMUnavailable
 from .style import STYLE
@@ -148,6 +149,9 @@ class AgentWorkflow:
             f"当日市场宽度：{breadth_desc}\n"
             f"近期教训（务必参考，避免重犯）：\n{memory.read_lessons() or '(无)'}"
         )
+        settled = decisions.recent_for_prompt()
+        if settled:
+            user += f"\n\n近期决策的结算结果（此前同类判断的真实后果，用于校准）：\n{settled}"
         system = (
             "你是 A股量化系统的研究员，同时扮演多头与空头两个角色。"
             "对每个候选给出 bull_case（看多理由，≤30字）和 bear_case（看空理由，≤30字），"
