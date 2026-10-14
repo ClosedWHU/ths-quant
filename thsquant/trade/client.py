@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -170,9 +171,10 @@ class ThsClient:
         code = int(j.get("errorcode", 0))
         msg = str(j.get("errormsg", "")).strip()
         ok = code == 0
+        m = re.search(r"合同号[为是]?\s*[:：]\s*(\d+)", msg)
         if not ok:
             logger.warning("{} 失败: {} {}", what, code, msg)
-        return Receipt(ok=ok, code=code, msg=msg, raw=j)
+        return Receipt(ok=ok, code=code, msg=msg, contract_no=m.group(1) if m else "", raw=j)
 
     def _section(self, j: dict, key: str, what: str) -> dict:
         """取 updateclass 的嵌套分段，并把嵌套层的 -1011 翻译成 SessionExpired。

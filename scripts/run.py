@@ -31,6 +31,9 @@ from thsquant.data.market import MarketData
 from thsquant.risk.gate import RiskGate
 from thsquant.risk.emergency import WATCH_CLOSE, WATCH_OPEN, compute_emergency, reprice_key
 from thsquant.session.refresh import SessionManager
+from thsquant.trade.models import Receipt, SessionExpired
+from thsquant.trade.reconcile import (UNKNOWN, classify, confirm_orders,
+                                      has_live_order, reconcile_day)
 from thsquant.strategy.rotation import RotationStrategy
 from thsquant.strategy.universe import build_universe, by_code, defensive_codes, risky_codes
 from thsquant.strategy.breadth import breadth_from_market
@@ -119,6 +122,52 @@ def lot_down(shares: float) -> int:
     return int(shares // 100) * 100
 
 
+def submit_order(sm, client, o):
+    """下单；会话失效时强制重绑后重试一次，重试前查重防双发。
+
+    SessionExpired 可能发生在"柜台已受理、响应没回来"的窗口，盲目重发就是
+    双倍下单。先找最近 3 分钟内同代码同方向的活跃委托，找到就复用其合同号，
+    找不到才重发。返回 (可能已更新的 client, Receipt)。
+    """
+    def _send(c):
+        # 卖单不传价：client 按买一价减两 tick 挂可成交限价（2026-10-13 教训：
+        # 按最新价挂的卖单在弱市 35 分钟没成交，被兜底撤单，只成交了买单腿）
+        return c.buy(o.code, o.shares, o.price) if o.side == "buy" \
+            else c.sell(o.code, o.shares)
+
+    try:
+        return client, _send(client)
+    except SessionExpired as e:
+        logger.warning("下单时会话失效（{}），重绑后重试", e)
+        rep = sm.ensure(force=True)
+        if not rep.ok:
+            return client, Receipt(ok=False, code=-99,
+                                   msg=f"会话失效且重绑失败: {rep.action} {rep.detail}", raw={})
+        client = sm.client()
+        try:
+            dup = has_live_order(client.orders(), o.code, o.side)
+        except Exception as qe:
+            logger.warning("重试前查重失败: {!r}", qe)
+            dup = None
+        if dup is not None:
+            logger.warning("柜台已有活跃委托 {} {}（合同 {}），复用不重发",
+                           dup.side, dup.code, dup.contract_no)
+            return client, Receipt(ok=True, code=0, contract_no=dup.contract_no,
+                                   msg=f"查重拦截重复单，复用合同 {dup.contract_no}", raw={})
+        return client, _send(client)
+
+
+def reconcile_today(orders) -> list[str]:
+    """台账当日 live 提交 vs 柜台当日委托。只提示差异，不自动处置（手工单是合法的）。"""
+    try:
+        td = ledger.load_trades()
+        trades = td.to_dict("records") if len(td) else []
+    except Exception as e:
+        logger.warning("对账读台账失败: {!r}", e)
+        return []
+    return reconcile_day(trades, orders, datetime.now().strftime("%Y-%m-%d"))
+
+
 def infer_trade_fees(client, executed: list, cash_before: float) -> dict[int, float]:
     fees = {i: 0.0 for i in range(len(executed))}
     if not executed:
@@ -172,6 +221,11 @@ def run_cycle(*, live: bool, times_note: str) -> int:
     cash = snap["fund"].available
     positions = snap["positions"]
     equity = snap["equity"]     # 总资产(zzc)，含冻结资金与市值，别用 available+市值
+
+    # 2b. 当日对账：台账 live 提交 vs 柜台当日委托（差异只提示，人工核对）
+    rec_issues = reconcile_today(snap["orders"])
+    for i in rec_issues:
+        logger.warning("对账: {}", i)
 
     # 3. 行情
     universe = build_universe(include_hk_stocks=bool(s.risk_path("universe", "enable_hk_stocks", default=False)))
@@ -265,6 +319,7 @@ def run_cycle(*, live: bool, times_note: str) -> int:
 
     # 7. 执行
     executed, failed = [], []
+    submitted: list[tuple] = []          # (OrderIntent, Receipt)，供成交确认与台账
     for o in gr.orders:
         if not live:
             logger.info("[dry-run] {} {} {} 股 @ {:.3f}  ({})", o.side, o.code, o.shares, o.price, o.reason)
@@ -282,16 +337,26 @@ def run_cycle(*, live: bool, times_note: str) -> int:
                 logger.error("跳过买入 {}：等待资金后仍不足一手", o.code)
                 failed.append((o, None))
                 continue
-        # 卖单不传价：client 按买一价减两 tick 挂可成交限价（2026-10-13 教训：
-        # 按最新价挂的卖单在弱市 35 分钟没成交，被兜底撤单，只成交了买单腿）
-        rc = client.buy(o.code, o.shares, o.price) if o.side == "buy" \
-            else client.sell(o.code, o.shares)
+        client, rc = submit_order(sm, client, o)
         if rc.ok:
             executed.append(o)
+            submitted.append((o, rc))
             logger.info("已提交 {} {} {} 股 @ {:.3f}: {}", o.side, o.code, o.shares, o.price, rc.msg)
         else:
             failed.append((o, rc))
             logger.error("下单失败 {} {} {} 股: {} {}", o.side, o.code, o.shares, rc.code, rc.msg)
+
+    # 7b. 成交确认：HTTP 200 ≠ 成交。轮询到终态；柜台查不到合同号 = unknown，
+    #     既不记成功也不记失败，交给盘中兜底与下一轮对账。
+    confirm: dict[int, str] = {}
+    if live and submitted:
+        contracts = {rc.contract_no: f"{o.side} {o.code} {o.shares} 股"
+                     for o, rc in submitted if rc.contract_no}
+        st_map = confirm_orders(client, contracts, timeout=90.0) if contracts else {}
+        for cno, st in st_map.items():
+            logger.info("成交确认 {} [{}]: {}", contracts[cno], cno, st)
+        for o, rc in submitted:
+            confirm[id(o)] = classify(st_map.get(rc.contract_no, UNKNOWN)) if rc.contract_no else UNKNOWN
 
     fees = infer_trade_fees(client, executed, cash) if live else {}
 
@@ -301,17 +366,20 @@ def run_cycle(*, live: bool, times_note: str) -> int:
     st["last_equity"] = equity
     save_state(st)
 
-    # 台账持久化：权益曲线与成交，供周报/图表回放
+    # 台账持久化：权益曲线与成交，供周报/图表回放/次日对账
     ledger.append_equity({"date": datetime.now().strftime("%Y-%m-%d"), "equity": equity,
                           "cash": cash, "market_value": snap["market_value"],
                           "frozen": snap.get("frozen", 0.0), "drawdown": drawdown,
                           "exposure": gr.exposure, "n_positions": len(positions)})
-    ledger.append_trades([
-        {"date": datetime.now().strftime("%Y-%m-%d"), "side": o.side, "code": o.code,
-         "shares": o.shares, "price": o.price, "fee": fees.get(i, 0.0), "reason": o.reason,
-         "result": "live" if live else "dry-run"}
-        for i, o in enumerate(executed)
-    ])
+    trade_rows = []
+    for i, o in enumerate(executed):
+        rc = next((r for oo, r in submitted if oo is o), None)
+        trade_rows.append({
+            "date": datetime.now().strftime("%Y-%m-%d"), "side": o.side, "code": o.code,
+            "shares": o.shares, "price": o.price, "fee": fees.get(i, 0.0), "reason": o.reason,
+            "result": "live" if live else "dry-run",
+            "contract_no": rc.contract_no if rc else "", "status": confirm.get(id(o), "")})
+    ledger.append_trades(trade_rows)
 
     lines = [
         f"# 运行报告 {datetime.now():%Y-%m-%d %H:%M} ({times_note}, {'LIVE' if live else 'dry-run'})",
@@ -324,11 +392,19 @@ def run_cycle(*, live: bool, times_note: str) -> int:
         "",
         "## 指令",
     ]
+    STATUS_TAG = {"filled": "✅已成", "cancelled": "🚫已撤", "rejected": "❌废单",
+                  "pending": "⏳未终态", "unknown": "❓待核", "": "✅已提交", "dry-run": "✅"}
     for o in gr.orders:
-        tag = "✅" if o in executed else "❌"
+        if o in executed:
+            st = confirm.get(id(o), "dry-run" if not live else "")
+            tag = STATUS_TAG.get(st, f"✅{st}")
+        else:
+            tag = "❌失败"
         lines.append(f"- {tag} {o.side} {o.code} {o.shares} 股 @ {o.price:.3f} — {o.reason}")
     if not gr.orders:
         lines.append("- (本轮无指令)")
+    if rec_issues:
+        lines += ["", "## 对账提示（需人工核对）"] + [f"- {i}" for i in rec_issues]
     lines += ["", "## 持仓"]
     for p in positions:
         lines.append(f"- {p.code} {p.name} 余额{p.balance} 可用{p.available} "
@@ -423,6 +499,17 @@ def watch_cycle(live: bool, times_note: str = "watch") -> int:
     for r in em.reasons:
         logger.warning("watch 兜底: {}", r)
 
+    def _watch_ledger(code: str, shares: int, price: float, reason: str, rc) -> None:
+        """watch 的实盘卖出/重报也进台账——否则次日对账会把它们标成来历不明。"""
+        try:
+            ledger.append_trades([{
+                "date": datetime.now().strftime("%Y-%m-%d"), "side": "sell", "code": code,
+                "shares": shares, "price": price, "fee": 0.0, "reason": reason,
+                "result": "live-watch", "contract_no": getattr(rc, "contract_no", ""),
+                "status": ""}])
+        except Exception as e:
+            logger.warning("watch 台账写入失败: {!r}", e)
+
     for o in em.cancels:
         if not live:
             logger.info("[dry-run] watch 撤单 {} {}", o.code, o.contract_no)
@@ -448,6 +535,7 @@ def watch_cycle(live: bool, times_note: str = "watch") -> int:
             rc = client.sell(o.code, o.amount)
         if rc.ok:
             logger.info("watch 重报卖单已提交 {} {} 股: {}", o.code, o.amount, rc.msg)
+            _watch_ledger(o.code, o.amount, o.price, "盘中重报卖单", rc)
         else:
             logger.error("watch 重报卖单失败 {} {}: {} {}", o.code, o.amount, rc.code, rc.msg)
 
@@ -458,6 +546,7 @@ def watch_cycle(live: bool, times_note: str = "watch") -> int:
         rc = client.sell(o.code, o.shares)  # 可成交限价，止损/熔断必须出去
         if rc.ok:
             logger.info("watch 已提交 {} {} {} 股: {}", o.side, o.code, o.shares, rc.msg)
+            _watch_ledger(o.code, o.shares, o.price, o.reason, rc)
         else:
             logger.error("watch 卖出失败 {} {}: {} {}", o.code, o.shares, rc.code, rc.msg)
 

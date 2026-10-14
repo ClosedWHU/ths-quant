@@ -184,6 +184,7 @@ class Receipt:
     ok: bool
     code: int
     msg: str
+    contract_no: str = ""      # 柜台合同号（从"合同号为:xxx"回执解析），成交确认/撤单凭据
     raw: dict = field(default_factory=dict)
 
     def __bool__(self) -> bool:

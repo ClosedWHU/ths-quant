@@ -356,6 +356,13 @@ def test_dry_run_sends_nothing():
     assert f.sent("tradestock") == [], "dry-run 不能真的下单"
 
 
+def test_receipt_parses_contract_no():
+    """回执必须解析出合同号——成交确认/撤单/防双发全靠它。"""
+    c, f = _client()
+    r = c.buy("600519", 100)
+    assert r.ok and r.contract_no == "3549926014"
+
+
 def test_cancel_posts_contract_and_date():
     c, f = _client()
     o = Order(contract_no="3549926014", date="20261010", time="09:31:05",
