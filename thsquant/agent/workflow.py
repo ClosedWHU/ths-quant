@@ -130,8 +130,13 @@ class AgentWorkflow:
 
     # ------------------------------------------------------------ 调研
 
-    def research(self, evidence: list[Evidence], breadth_desc: str = "") -> dict[str, dict]:
-        """调研：给每个候选产出 thesis / chase 判定 / 置信度。失败回退规则判定。"""
+    def research(self, evidence: list[Evidence], breadth_desc: str = "", *,
+                 lessons: str | None = None, settled: str | None = None) -> dict[str, dict]:
+        """调研：给每个候选产出 thesis / chase 判定 / 置信度。失败回退规则判定。
+
+        lessons/settled 默认读当前 memory；历史回放必须显式传 as-of 版本，
+        否则未来的教训/结算会穿进过去的 prompt（前视污染，回放结论作废）。
+        """
         rules = {}
         for e in evidence:
             # 现算 chase，不依赖 e.chase 是否被预置——fallback 必须自足。
@@ -143,15 +148,16 @@ class AgentWorkflow:
         if not self.llm.configured:
             return rules
 
+        lessons_text = memory.read_lessons() if lessons is None else lessons
+        settled_text = decisions.recent_for_prompt() if settled is None else settled
         table = "\n".join(e.to_line() for e in evidence)
         user = (
             f"候选标的与行情证据：\n{table}\n\n"
             f"当日市场宽度：{breadth_desc}\n"
-            f"近期教训（务必参考，避免重犯）：\n{memory.read_lessons() or '(无)'}"
+            f"近期教训（务必参考，避免重犯）：\n{lessons_text or '(无)'}"
         )
-        settled = decisions.recent_for_prompt()
-        if settled:
-            user += f"\n\n近期决策的结算结果（此前同类判断的真实后果，用于校准）：\n{settled}"
+        if settled_text:
+            user += f"\n\n近期决策的结算结果（此前同类判断的真实后果，用于校准）：\n{settled_text}"
         system = (
             "你是 A股量化系统的研究员，同时扮演多头与空头两个角色。"
             "对每个候选给出 bull_case（看多理由，≤30字）和 bear_case（看空理由，≤30字），"

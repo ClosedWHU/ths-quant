@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from pathlib import Path
 
 import requests
 from loguru import logger
@@ -28,12 +30,16 @@ class LLMUnavailable(RuntimeError):
 
 class LLM:
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
-                 timeout: float = 120.0, temperature: float = 0.2) -> None:
+                 timeout: float = 120.0, temperature: float = 0.2,
+                 snapshot_dir: str = "") -> None:
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
         self.timeout = timeout
         self.temperature = temperature
+        # 审计快照：每次调用的完整 prompt+response 落盘（TraderHarness 做法），
+        # 回放评估/事后复盘时决策才可复现。生产默认不开，replay 脚本开。
+        self.snapshot_dir = Path(snapshot_dir) if snapshot_dir else None
 
     @property
     def configured(self) -> bool:
@@ -61,9 +67,30 @@ class LLM:
             # 推理型模型（deepseek-v4-pro / gpt-5.5 等）可能把 max_tokens 烧在
             # reasoning_content 上，content 返回空串而 JSON 藏在思考文本里——
             # 拿 reasoning_content 兜底，_extract_json 照样能抠出来。
-            return msg.get("content") or msg.get("reasoning_content") or ""
+            content = msg.get("content") or msg.get("reasoning_content") or ""
+            self._snapshot(system, user, body, content)
+            return content
         except Exception as e:
             raise LLMUnavailable(f"LLM 调用失败: {type(e).__name__}: {str(e)[:160]}") from e
+
+    def _snapshot(self, system: str, user: str, body: dict, content: str) -> None:
+        if not self.snapshot_dir:
+            return
+        try:
+            self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            p = self.snapshot_dir / f"{ts}_{self.model}_{abs(hash(system)) % 10000:04d}.json"
+            ch = (body.get("choices") or [{}])[0]
+            p.write_text(json.dumps({
+                "ts": ts, "model": self.model, "temperature": self.temperature,
+                "system": system, "user": user,
+                "content": content,
+                "reasoning_content": (ch.get("message") or {}).get("reasoning_content") or "",
+                "finish_reason": ch.get("finish_reason"),
+                "usage": body.get("usage", {}),
+            }, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:                      # 快照失败不影响主流程
+            logger.debug("LLM 快照写入失败: {!r}", e)
 
     def chat_json(self, system: str, user: str, *, required: tuple[str, ...],
                   max_tokens: int = 4000) -> dict:
