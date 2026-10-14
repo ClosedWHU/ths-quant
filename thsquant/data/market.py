@@ -64,7 +64,7 @@ class RealtimeQuote:
     code: str
     name: str
     price: float
-    pct_chg: float
+    pct_chg: float        # 当日涨跌幅，小数（0.02 = +2%）；源数据的百分数在 quote() 里已归一
     pre_close: float
     high: float
     low: float
@@ -161,7 +161,13 @@ class MarketData:
         d = self._fetcher.quote_one(code)
         q = None if d is None else RealtimeQuote(
             code=str(d.get("code", code)), name=str(d.get("name", "")),
-            price=float(d.get("price", 0.0)), pct_chg=float(d.get("pct_chg", 0.0)),
+            price=float(d.get("price", 0.0)),
+            # 三个实时源原生都是百分数（0.02 表示 0.02%），这里统一转成小数
+            # （0.0002）。下游 Evidence/追涨阈值全按小数语义（CHASE_DAY_SPIKE=0.07）。
+            # 2026-10-14 修复：此前直存百分数，+0.5% 被当成 +50%——单日暴涨
+            # 追涨从 0.07% 就误触发，货币 ETF 的 ±0.02% 微动被显示成 ±2%，
+            # LLM 审核据此把防御仓当追涨砍半。
+            pct_chg=float(d.get("pct_chg", 0.0)) / 100.0,
             pre_close=float(d.get("pre_close", 0.0)), high=float(d.get("high", 0.0)),
             low=float(d.get("low", 0.0)), open=float(d.get("open", 0.0)),
             volume=float(d.get("volume", 0.0)), amount=float(d.get("amount", 0.0)),

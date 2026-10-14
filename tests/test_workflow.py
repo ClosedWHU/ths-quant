@@ -74,6 +74,12 @@ def test_chase_flag_day_spike():
     assert chase
 
 
+def test_chase_flag_not_triggered_by_half_percent():
+    """+0.5% 不是单日暴涨。旧单位 bug 把百分数(0.5)当小数，0.07% 就误触发。"""
+    chase, _ = rule_chase_flag(_ev(pct_chg=0.005))
+    assert not chase
+
+
 def test_no_chase_when_pulled_back():
     chase, _ = rule_chase_flag(_ev(mom20=0.15, off_high20=-0.12))
     assert not chase, "大涨但已明显回调的不算追高"
