@@ -53,7 +53,19 @@ python scripts/backtest_rotation.py --start 20240101   # 近期窗口
 python scripts/backtest_rotation.py --no-breaker       # 熔断对照
 python scripts/compare_turnover.py                     # 双动量/排名缓冲/防御口径 A/B
 python scripts/sweep_rotation.py                       # 参数扫描
+python scripts/backtest_stats.py                       # 显著性/蒙特卡洛/walk-forward/tearsheet
+python scripts/replay_llm.py --max-dates 4             # LLM 否决层反事实回放
 ```
+
+## 统计检验（2026-10-14，`scripts/backtest_stats.py`）
+
+点估计会骗人，三个检验回答三个问题（全区间 2021-2026，vs 510300 基准）：
+
+1. **超额收益显著吗？——方向为正，未达 5% 显著。** bootstrap 2000 次：日均超额 +0.042%（年化约 +10.7%），95% CI [-0.02%, +0.11%]，p=0.10。诚实结论：六年样本+日频噪声下，这是"很可能有效"，不是"统计证明有效"。
+2. **回撤是运气吗？——不是，回撤控制真实有效。** 打乱日收益顺序重放 1000 条路径：乱序中位回撤 -21.3%，真实只有 -15.1%（比 93% 的随机路径都浅）。熔断+防御轮动确实压住了回撤，而不是恰好没踩到坏序列。
+3. **参数跨时间稳吗？——"每窗口重选最优"一文不值。** walk-forward（24 个月训练选参 → 6 个月样本外，7 折）：选中参数完全漂移（mom×ma×k 的 8 种组合全出现过），拼接样本外总收益 **-2.0%**、Sharpe 0.01。这直接实证了 pitfalls #20：正确做法是固定当前稳健组合，不追任一窗口的最优。
+
+Tearsheet 输出到 `report/tearsheet-*.html`（装了 quantstats 会额外出 qs 扩展版）；周报自动引用 `var/backtest_stats.json` 的摘要。
 
 ## 风控（config/risk.yaml）
 

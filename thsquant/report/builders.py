@@ -143,6 +143,14 @@ def weekly_html(*, md=None, include_paper: bool = True) -> str:
         if pp:
             blocks.append({"type": "md", "text": "## 纸面荐股（不进实盘）\n\n" + pp})
 
+    bts = _backtest_stats_md()
+    if bts:
+        blocks.append({"type": "md", "text": bts})
+
+    dec = _read("decision_stats.md", "决策质量")
+    if dec:
+        blocks.append({"type": "md", "text": dec})
+
     blocks.append({"type": "md", "text": "## 复盘结论\n\n" + (_read("last_plan.md", "本周计划") or "（暂无）")})
 
     title = f"投资周报 {week_start:%Y-%m-%d} ~ {now:%Y-%m-%d}"
@@ -216,3 +224,38 @@ def _read(name: str, label: str) -> str:
 def _paper_picks_text() -> str:
     p = Path("memory") / "paper_picks.md"
     return p.read_text(encoding="utf-8")[:2000] if p.exists() else ""
+
+
+def _backtest_stats_md() -> str:
+    """var/backtest_stats.json 的显著性摘要（scripts/backtest_stats.py 产出）。
+
+    周报里只放结论行；完整表格在 report/tearsheet-*.html。文件缺失就跳过
+    ——统计是增强项，不该让周报因为它挂掉。
+    """
+    import json
+    p = Path("var") / "backtest_stats.json"
+    if not p.exists():
+        return ""
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    b = d.get("bootstrap") or {}
+    mc = d.get("monte_carlo") or {}
+    wf = d.get("walk_forward") or {}
+    lines = [f"## 回测统计（{str(d.get('generated', ''))[:10]}）", ""]
+    if b.get("p_value") is not None:
+        ci = b.get("ci95") or [0, 0]
+        lines.append(f"- 超额 vs 510300：日均 {b.get('mean_excess', 0):+.3%}，"
+                     f"95%CI [{ci[0]:+.3%}, {ci[1]:+.3%}]，p={b.get('p_value'):.3f}")
+    if mc.get("percentile_of_actual") is not None:
+        lines.append(f"- 最大回撤 {mc.get('actual_max_dd', 0):.1%}（乱序路径中位 "
+                     f"{mc.get('mc_median_dd', 0):.1%}，真实处于 {mc['percentile_of_actual']:.0%} 分位）")
+    sm = wf.get("stitched_metrics") or {}
+    if sm:
+        lines.append(f"- walk-forward 样本外：收益 {sm.get('total_return', 0):+.1%}，"
+                     f"Sharpe {sm.get('sharpe', 0):.2f}，回撤 {sm.get('max_drawdown', 0):.1%}")
+    stab = wf.get("param_stability") or {}
+    if stab:
+        lines.append("- 各折选参：" + "；".join(f"{k}={v}" for k, v in stab.items()))
+    return "\n".join(lines) if len(lines) > 2 else ""

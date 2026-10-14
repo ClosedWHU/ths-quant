@@ -26,6 +26,7 @@ pyarrow>=15.0          # 日线 parquet 缓存（缺省退 pickle，但慢）
 # 报告图表与渲染
 matplotlib>=3.8
 markdown-it-py>=3.0
+quantstats>=0.0.62     # tearsheet 扩展报告（backtest_stats.py 装了才生成 qs 版）
 
 # 测试
 pytest>=8.0
