@@ -152,6 +152,14 @@ profile 登录态死 → 账密登录，可能触发滑块，自动解
 
 `v` 是 Chameleon 动态算的，所以续期方式是"让浏览器自己算"，比逆向它便宜得多。
 
+## 查询分段的盘中语义
+
+2026-10-14 实测（对账功能开发时踩出来的）：
+
+- `qryChedan`（委托查询，`cmd_qu_chedan`）**只含活动委托**——已成/已撤的单盘中就从列表消失，不是"当日全量委托"。拿它做"提交过什么"的对账会全是误报。
+- `qryChengjiao`（成交查询，`cmd_qu_chengjiao`）存在且 errorcode=0，成交单在这里；**收盘清算后清空**（当晚查今早的成交为 0 行）。字段沿用 d_21xx 约定（d_2102 代码 / d_2109 方向），完整字段表待盘中带数据核实。
+- 推论：盘中对账 = 活动委托 + 当日成交 两个来源合并；盘外两个列表都不可信，对账要么跳过要么抑制单向提示（`reconcile_day(suppress_ledger_only=...)`）。
+
 ## 参考项目
 
 **执行层**：[`Cfu4536/ths_simulated_API`](https://github.com/Cfu4536/ths_simulated_API)（cgiwt 接口逆向，本项目的协议基础）· [`shidenggui/easytrader`](https://github.com/shidenggui/easytrader) 10.2k · [`nladuo/THSTrader`](https://github.com/nladuo/THSTrader) 811（App + uiautomator2，已停更）· [`Guling-Pro/guling-trader`](https://github.com/Guling-Pro/guling-trader)（xiadan.exe → MCP）

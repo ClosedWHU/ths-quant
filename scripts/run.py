@@ -158,15 +158,28 @@ def submit_order(sm, client, o):
         return client, _send(client)
 
 
-def reconcile_today(orders) -> list[str]:
-    """台账当日 live 提交 vs 柜台当日委托。只提示差异，不自动处置（手工单是合法的）。"""
+def reconcile_today(client, orders) -> list[str]:
+    """台账当日 live 提交 vs 柜台委托+成交。
+
+    柜台 qryChedan 只含活动委托（已成/已撤盘中即消失），成交另查 qryChengjiao；
+    收盘清算后两个列表都清空——盘外抑制"台账有柜台无"的单向提示，防误报。
+    """
     try:
         td = ledger.load_trades()
         trades = td.to_dict("records") if len(td) else []
     except Exception as e:
         logger.warning("对账读台账失败: {!r}", e)
         return []
-    return reconcile_day(trades, orders, datetime.now().strftime("%Y-%m-%d"))
+    now = datetime.now()
+    in_session = now.weekday() < 5 and (9, 25) <= (now.hour, now.minute) <= (15, 5)
+    fills = []
+    if in_session:
+        try:
+            fills = client.trades_today()
+        except Exception as e:
+            logger.warning("对账查成交失败: {!r}", e)
+    return reconcile_day(trades, orders, now.strftime("%Y-%m-%d"),
+                         fills=fills, suppress_ledger_only=not in_session)
 
 
 def infer_trade_fees(client, executed: list, cash_before: float) -> dict[int, float]:
@@ -223,8 +236,8 @@ def run_cycle(*, live: bool, times_note: str) -> int:
     positions = snap["positions"]
     equity = snap["equity"]     # 总资产(zzc)，含冻结资金与市值，别用 available+市值
 
-    # 2b. 当日对账：台账 live 提交 vs 柜台当日委托（差异只提示，人工核对）
-    rec_issues = reconcile_today(snap["orders"])
+    # 2b. 当日对账：台账 live 提交 vs 柜台委托+成交（差异只提示，人工核对）
+    rec_issues = reconcile_today(client, snap["orders"])
     for i in rec_issues:
         logger.warning("对账: {}", i)
 

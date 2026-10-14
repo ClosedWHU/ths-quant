@@ -78,12 +78,18 @@ def confirm_orders(client, contracts: dict[str, str], timeout: float = 90.0,
     return {c: status.get(c, UNKNOWN) for c in contracts}
 
 
-def reconcile_day(trades: list[dict], orders: list[Order], today: str) -> list[str]:
-    """台账当日 live 提交 vs 柜台当日委托，按 (代码, 方向) 计数对账。
+def reconcile_day(trades: list[dict], orders: list[Order], today: str,
+                  fills: list[dict] | None = None,
+                  suppress_ledger_only: bool = False) -> list[str]:
+    """台账当日 live 提交 vs 柜台当日 委托+成交，按 (代码, 方向) 计数对账。
+
+    柜台语义（2026-10-14 实测）：qryChedan 只含活动委托，已成/已撤盘中即消失，
+    所以成交要另查 qryChengjiao（fills，原始行）合并计数；收盘清算后两者都会
+    清空——盘外调用必须 suppress_ledger_only=True，否则"台账有柜台无"全是误报。
 
     trades 里 result 必须是 live/live-watch（dry-run 不算提交过）。
-    柜台委托多于台账：手工单、或系统提交后宕机没记上；台账多于柜台：
-    提交被拒但记了账、或合同号丢失。都只提示，不自动处置。
+    柜台多于台账：手工单、或系统提交后宕机没记上。台账多于柜台（盘中）：
+    提交被拒但记了账。都只提示，不自动处置。
     """
     issues: list[str] = []
     ledger: dict[tuple[str, str], int] = {}
@@ -92,16 +98,30 @@ def reconcile_day(trades: list[dict], orders: list[Order], today: str) -> list[s
             continue
         k = (str(t.get("code", "")), SIDE_CN.get(str(t.get("side", "")), str(t.get("side", ""))))
         ledger[k] = ledger.get(k, 0) + 1
+
     counter: dict[tuple[str, str], int] = {}
     for o in orders:
         k = (o.code, (o.side or "").strip())
         counter[k] = counter.get(k, 0) + 1
+    for row in fills or []:
+        code = str(row.get("d_2102", ""))
+        side = str(row.get("d_2109", "")).strip()
+        if not code:
+            continue
+        k = (code, side if side in ("买入", "卖出") else "*")   # 方向字段未知时按任意方向计
+        counter[k] = counter.get(k, 0) + 1
 
-    for k, n in sorted(ledger.items()):
-        m = counter.get(k, 0)
-        if m < n:
-            issues.append(f"台账今日 {n} 笔 live {k[1]} {k[0]}，柜台仅 {m} 笔——疑似提交被拒但已记账，需人工核对")
+    def _counter_for(code: str, side: str) -> int:
+        return counter.get((code, side), 0) + counter.get((code, "*"), 0)
+
+    if not suppress_ledger_only:
+        for k, n in sorted(ledger.items()):
+            m = _counter_for(*k)
+            if m < n:
+                issues.append(f"台账今日 {n} 笔 live {k[1]} {k[0]}，柜台委托+成交仅 {m} 笔——疑似提交被拒但已记账，需人工核对")
     for k, n in sorted(counter.items()):
+        if k[1] == "*":
+            continue
         m = ledger.get(k, 0)
         if m < n:
             issues.append(f"柜台今日 {n} 笔 {k[1]} {k[0]}，台账仅 {m} 笔——手工单或宕机窗口内提交，需人工核对")

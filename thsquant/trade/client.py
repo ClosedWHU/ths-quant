@@ -216,6 +216,18 @@ class ThsClient:
         rows = self._section(j, "qryChedan", "查委托").get("list") or []
         return [Order.parse(d) for d in rows]
 
+    def trades_today(self) -> list[dict]:
+        """当日成交查询（qryChengjiao 分段，2026-10-14 实测存在且 errorcode=0）。
+
+        模拟盘柜台的 qryChedan **只含活动委托**——已成/已撤盘中即从列表消失，
+        所以对账必须 委托+成交 两个来源合看。收盘清算后成交列表也会清空，
+        盘外调用返回空是正常现象，别当异常。返回原始行（d_21xx 字段），
+        字段语义待盘中带数据核实，目前只按 代码=d_2102 / 方向=d_2109 取用。
+        """
+        j = self._post(EP_QUERY, {"type": "cmd_qu_chengjiao",
+                                  "updateClass": "qryzijin|qryChengjiao|"}, what="查成交")
+        return self._section(j, "qryChengjiao", "查成交").get("list") or []
+
     def quote(self, code: str, *, side: str = "buy", retries: int = 1) -> Quote:
         """查现价/可买量/mkcode/五档。
 

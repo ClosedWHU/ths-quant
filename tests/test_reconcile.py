@@ -102,7 +102,7 @@ def test_reconcile_ignores_dry_run_and_other_days():
 def test_reconcile_flags_ledger_only():
     trades = [{"date": "2026-10-14", "side": "sell", "code": "511010", "result": "live"}]
     issues = reconcile_day(trades, [], "2026-10-14")
-    assert len(issues) == 1 and "柜台仅 0 笔" in issues[0]
+    assert len(issues) == 1 and "仅 0 笔" in issues[0]
 
 
 def test_reconcile_flags_counter_only():
@@ -114,6 +114,26 @@ def test_reconcile_counts_live_watch():
     """watch 的重报/止损卖出记 live-watch，对账时算台账侧。"""
     trades = [{"date": "2026-10-14", "side": "sell", "code": "511010", "result": "live-watch"}]
     assert reconcile_day(trades, [_ord()], "2026-10-14") == []
+
+
+def test_reconcile_counts_fills():
+    """柜台委托列表只含活动单——已成的要靠成交查询补计数。"""
+    trades = [{"date": "2026-10-14", "side": "sell", "code": "511010", "result": "live"}]
+    fills = [{"d_2102": "511010", "d_2109": "卖出"}]
+    assert reconcile_day(trades, [], "2026-10-14", fills=fills) == []
+
+
+def test_reconcile_fills_unknown_side_matches_any():
+    trades = [{"date": "2026-10-14", "side": "sell", "code": "511010", "result": "live"}]
+    fills = [{"d_2102": "511010"}]          # 方向字段缺失 → 按任意方向计
+    assert reconcile_day(trades, [], "2026-10-14", fills=fills) == []
+
+
+def test_reconcile_suppress_ledger_only_off_session():
+    """收盘清算后柜台列表清空，'台账有柜台无'必须抑制，否则天天误报。"""
+    trades = [{"date": "2026-10-14", "side": "sell", "code": "511010", "result": "live"}]
+    assert reconcile_day(trades, [], "2026-10-14", suppress_ledger_only=True) == []
+    assert len(reconcile_day(trades, [], "2026-10-14")) == 1
 
 
 # ------------------------------------------------------------------ 查重防双发
