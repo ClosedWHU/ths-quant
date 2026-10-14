@@ -57,7 +57,7 @@ def test_incomplete_today_bar_is_refetched(tmp_path, monkeypatch):
 
     second = MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
     assert len(fetcher.calls) == 2
-    assert fetcher.calls[1]["beg"] == "20261012"
+    assert fetcher.calls[1]["beg"] == "20260912", "增量要带 30 天重叠窗口（qfq 重定基检测）"
     assert second.iloc[-1]["close"] == pytest.approx(140.818)
 
 
@@ -96,3 +96,73 @@ def test_completed_cache_is_not_refetched(tmp_path, monkeypatch):
     df = MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
     assert len(fetcher.calls) == 1
     assert df.iloc[-1]["close"] == pytest.approx(140.771)
+
+
+# ------------------------------------------------------------------ 复权口径
+
+def _frame(*rows) -> pd.DataFrame:
+    """rows: (Timestamp, close)。多行中文列帧，FakeFetcher 用。"""
+    return pd.DataFrame({
+        "日期": [r[0].strftime("%Y-%m-%d") for r in rows],
+        "收盘": [str(r[1]) for r in rows],
+        "成交量": ["1000"] * len(rows),
+    })
+
+
+def test_basis_mismatch_helper():
+    d1, d2 = pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-13")
+    cached = pd.DataFrame({"date": [d1, d2], "close": [100.0, 101.0]})
+    same = pd.DataFrame({"date": [d1, d2], "close": [100.0, 101.2]})
+    diff = pd.DataFrame({"date": [d1, d2], "close": [107.0, 108.0]})
+    assert not market_mod._basis_mismatch(cached, same)
+    assert market_mod._basis_mismatch(cached, diff)
+    # 只有最后一天不同（盘中不完整 bar 更新）→ ignore_last 后不算冲突
+    tail_only = pd.DataFrame({"date": [d1, d2], "close": [100.0, 108.0]})
+    assert market_mod._basis_mismatch(cached, tail_only)
+    assert not market_mod._basis_mismatch(cached, tail_only, ignore_last=True)
+
+
+def test_basis_mismatch_triggers_full_rebuild(tmp_path, monkeypatch):
+    """缓存是东财口径、增量是别家口径（偏差 7%）→ 禁止合并，单一来源全量重建。
+
+    2026-10-13 事故：腾讯 qfq 增量拼进东财口径缓存，拼接点出现假跳变，
+    全区间回测从 +65.6% 掉到 -2.8%，实盘信号被污染。
+    """
+    d1, d2 = pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-13")
+    morning, after_close = d2.replace(hour=10), d2.replace(hour=16, minute=30)
+    fetcher = FakeFetcher([
+        _frame((d1, 100.0), (d2, 101.0)),      # #1 建缓存（东财口径）
+        _frame((d1, 107.0), (d2, 108.0)),      # #2 增量（异口径，+7%）
+        _frame((d1, 100.0), (d2, 101.4)),      # #3 全量重建（口径一致）
+    ])
+    monkeypatch.setattr(market_mod, "_now", lambda: morning)
+    MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
+    _set_mtime(_cache_file(tmp_path), morning)
+
+    monkeypatch.setattr(market_mod, "_now", lambda: after_close)
+    df = MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
+
+    assert len(fetcher.calls) == 3, "应触发一次全量重建"
+    assert fetcher.calls[2]["beg"] == "20261001", "重建要从头拉"
+    assert list(df["close"]) == [pytest.approx(100.0), pytest.approx(101.4)], \
+        "异口径的 107/108 绝不能进结果"
+
+
+def test_intraday_last_bar_update_is_not_basis_mismatch(tmp_path, monkeypatch):
+    """最后一天盘中价 → 收盘价的正常更新（差 2.4% > 容差）不该触发重建。"""
+    d1, d2 = pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-13")
+    morning, after_close = d2.replace(hour=10), d2.replace(hour=16, minute=30)
+    fetcher = FakeFetcher([
+        _frame((d1, 100.0), (d2, 101.0)),      # 盘中快照
+        _frame((d2, 103.4)),                   # 同日收盘定稿（合法差异）
+    ])
+    monkeypatch.setattr(market_mod, "_now", lambda: morning)
+    MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
+    _set_mtime(_cache_file(tmp_path), morning)
+
+    monkeypatch.setattr(market_mod, "_now", lambda: after_close)
+    df = MarketData(cache_dir=tmp_path, fetcher=fetcher).daily("511010", start="20261001")
+
+    assert len(fetcher.calls) == 2, "不该触发重建"
+    assert df.iloc[-1]["close"] == pytest.approx(103.4)
+    assert df.iloc[0]["close"] == pytest.approx(100.0)

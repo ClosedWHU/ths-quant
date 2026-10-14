@@ -209,18 +209,41 @@ class MarketData:
                 self._daily_mem[(code, adjust, start, end)] = out
             return out
         need_from = start
+        incomplete = False
         if cached is not None and len(cached):
             last_date = pd.Timestamp(cached["date"].max()).normalize()
-            if _cache_incomplete(cached_path, last_date, code):
-                need_from = last_date.strftime("%Y%m%d")
-            else:
-                need_from = (last_date + pd.Timedelta(days=1)).strftime("%Y%m%d")
+            incomplete = _cache_incomplete(cached_path, last_date, code)
+            # 增量永远带 OVERLAP_DAYS 重叠窗口：qfq 会随每次分红除权整体重定基
+            # （东财实测 510300 同一历史日在两个时点拉取相差 6.6%），没有重叠
+            # 就永远发现不了，拼接点静默漂移。重叠日交给 _basis_mismatch 校验，
+            # 超差即全量重建。顺带覆盖"最后一天是不完整 bar 需重拉"的场景。
+            need_from = (last_date - pd.Timedelta(days=OVERLAP_DAYS)).strftime("%Y%m%d")
 
         fresh = _norm(self._fetcher.history(code, beg=need_from, end=end, klt=KLT_DAILY,
                                              adjust=adjust), _HIST_MAP)
         if len(fresh):
             fresh["date"] = pd.to_datetime(fresh["date"])
             fresh = fresh.sort_values("date").drop_duplicates("date")
+
+        if _basis_mismatch(cached, fresh, ignore_last=incomplete):
+            # 增量数据与缓存复权口径不一致（换源/截断混入）。直接合并会在拼接点
+            # 产生假跳变污染动量信号（2026-10-13 事故），改用单一来源全量重建。
+            logger.error("daily {}: 数据源与缓存复权口径不一致，尝试全量重建", code)
+            cached_min = pd.Timestamp(cached["date"].min()).strftime("%Y%m%d")
+            full = _norm(self._fetcher.history(code, beg=min(str(start), cached_min),
+                                               end=end, klt=KLT_DAILY, adjust=adjust),
+                         _HIST_MAP)
+            if len(full):
+                full["date"] = pd.to_datetime(full["date"])
+                full = full.sort_values("date").drop_duplicates("date")
+            covers = (len(full) and
+                      full["date"].min() <= pd.Timestamp(cached["date"].min()) + pd.Timedelta(days=7))
+            if covers:
+                cached, fresh = None, full       # 单一口径整体替换
+            else:
+                logger.error("daily {}: 重建未覆盖原历史范围，保留旧缓存、丢弃本次增量", code)
+                fresh = fresh.iloc[0:0]
+
         if cached is not None and len(cached):
             merged = pd.concat([cached, fresh], ignore_index=True)
             merged = merged.sort_values("date").drop_duplicates("date", keep="last")
@@ -317,6 +340,38 @@ def _cache_complete(path: Path | None, last: pd.Timestamp, code: str) -> bool:
 
 def _cache_incomplete(path: Path | None, last: pd.Timestamp, code: str) -> bool:
     return not _cache_complete(path, last, code)
+
+
+# 不同源前复权收盘价在重叠日期的容差。东财 vs 腾讯对分红 ETF 的口径差实测
+# 3%~7%（差值≈累计分红），而同一源两次拉取只差浮点噪声，0.5% 足够分开两者。
+QFQ_BASIS_TOL = 0.005
+
+# 增量拉取的重叠窗口（自然日）。qfq 随分红整体重定基，重叠校验才能发现。
+OVERLAP_DAYS = 30
+
+
+def _basis_mismatch(cached: pd.DataFrame | None, fresh: pd.DataFrame,
+                    *, ignore_last: bool = False, tol: float = QFQ_BASIS_TOL) -> bool:
+    """缓存与新数据的重叠日期收盘价是否超容差 → 复权口径不同，禁止直接合并。
+
+    ignore_last=True 用于"最后一天是不完整 bar 的盘中重拉"：那天缓存值是盘中
+    快照、重拉值是更新的价，差异合法，不参与口径比对；其余重叠日仍严格比。
+    """
+    if cached is None or not len(cached) or fresh is None or not len(fresh):
+        return False
+    a = cached.copy()
+    b = fresh.copy()
+    a["date"] = pd.to_datetime(a["date"]).dt.normalize()
+    b["date"] = pd.to_datetime(b["date"]).dt.normalize()
+    a = a.drop_duplicates("date").set_index("date")["close"].astype(float)
+    b = b.drop_duplicates("date").set_index("date")["close"].astype(float)
+    common = a.index.intersection(b.index)
+    if ignore_last and len(a):
+        common = common[common < a.index.max()]
+    if not len(common):
+        return False
+    rel = (a[common] / b[common] - 1.0).abs()
+    return bool((rel > tol).any())
 
 
 def _cache_fresh(last: pd.Timestamp, path: Path | None = None, code: str = "") -> bool:
@@ -472,21 +527,32 @@ class _DefaultFetcher:
         return ef.stock.get_realtime_quotes()
 
     def history(self, code: str, beg: str, end: str, klt: int, adjust: str) -> pd.DataFrame:
+        """日线主源必须是东财（efinance）——历史缓存的前复权口径以东财为准。
+
+        腾讯 fqkline 的 qfq 只回 ~640 根（约 2.6 年）且复权口径与东财不同
+        （实测 2026-10-13：510300 在 2024-02-20 两家相差 +7.2%，无分红的黄金
+        ETF 则完全一致——差值就是累计分红）。混源合并会在拼接点产生假跳变，
+        污染所有动量信号，所以腾讯只做 fallback（带覆盖度检查），daily() 的
+        合并层还有复权口径校验兜底（_basis_mismatch）。
+        """
+        import efinance as ef
+        fqt = {"qfq": 1, "hfq": 2, "none": 0}.get(adjust, 1)
+        try:
+            df = ef.stock.get_quote_history(code, beg=beg, end=end, klt=klt, fqt=fqt)
+            if len(df):
+                return df
+            logger.debug("efinance history {} 返回空", code)
+        except Exception as e:
+            logger.debug("efinance history {} 失败: {!r}", code, e)
+
         if klt == KLT_DAILY and adjust in ("qfq", "hfq"):
             try:
                 df = self._tencent_history(code, adjust, beg=beg)
                 if len(df):
                     return df
             except Exception as e:
-                logger.debug("tencent history {} 失败，回退 efinance: {!r}", code, e)
-
-        import efinance as ef
-        fqt = {"qfq": 1, "hfq": 2, "none": 0}.get(adjust, 1)
-        try:
-            return ef.stock.get_quote_history(code, beg=beg, end=end, klt=klt, fqt=fqt)
-        except Exception as e:
-            logger.debug("efinance history {} 失败，回退新浪: {!r}", code, e)
-            return self._sina_history(code, adjust)
+                logger.debug("tencent history {} 失败，回退新浪: {!r}", code, e)
+        return self._sina_history(code, adjust)
 
     def _tencent_history(self, code: str, adjust: str, beg: str = "",
                          count: int = TENCENT_DAILY_COUNT) -> pd.DataFrame:
@@ -513,8 +579,16 @@ class _DefaultFetcher:
         if beg:
             first = pd.to_datetime(records[0]["日期"], errors="coerce")
             beg_dt = pd.to_datetime(beg, errors="coerce")
-            if pd.notna(beg_dt) and pd.notna(first) and first > beg_dt and len(records) >= count:
-                raise LookupError(f"tencent history {code} 仅回到 {first.date()}，早于 {beg}")
+            if pd.notna(beg_dt) and pd.notna(first) and first > beg_dt:
+                # 腾讯 qfq 日线只保留 ~640 根，覆盖不到 beg 就是被截断——必须报错
+                # 换源。曾经只在 len>=count 时才报，641 行被当成全量 silently 接受，
+                # 结果 2.6 年的数据冒充 6 年历史（2026-10-13 缓存污染事故根因之一）。
+                raise LookupError(f"tencent history {code} 仅回到 {first.date()}，未覆盖 beg={beg}")
+            cutoff = beg_dt.strftime("%Y-%m-%d") if pd.notna(beg_dt) else ""
+            if cutoff:
+                records = [r for r in records if str(r["日期"]) >= cutoff]
+        if not records:
+            raise LookupError(f"tencent history {code} beg={beg} 之后无数据")
         return pd.DataFrame(records)
 
     def _sina_history(self, code: str, adjust: str) -> pd.DataFrame:
