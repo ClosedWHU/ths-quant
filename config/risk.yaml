@@ -79,9 +79,21 @@ strategy:
   mom_window: 20
   skip: 5
   risk_ma: 20
-  defensive_rsi_filter: false
-  defensive_top_weight: 0.8
+  # 防御池启用 RSI 超买过滤 + 等权（"老口径"）。2026-10-13 干净数据 A/B：
+  # 过滤超买防御资产（如暴涨中的黄金）全区间 Sharpe 0.61→0.70，两窗口都更稳。
+  defensive_rsi_filter: true
+  defensive_top_weight: 0.5
   rebalance_every: 20
+  # 跨资产双动量：risk-on 时若风险资产最强动量 ≤ 防御资产最强动量，整体转防御。
+  # 干净数据 A/B（compare_turnover.py）两窗口同时改善：
+  #   全区间 +60.3%→+66.4%、maxDD -18.5%→-15.1%；近期 Sharpe 0.76→1.01。
+  # 注意：曾在混口径污染数据上测得"从不触发"的假结论（见 pitfalls #23），
+  # 数据口径修复后重测才拿到真实效果。
+  dual_momentum: true
+  # 排名滞后缓冲：干净数据 A/B 明确否决——全区间 +53.6%→+34.1%（动量轮动的
+  # alpha 恰恰来自及时换出衰减标的）。之前"缓冲有效"是污染数据的假跳变被缓冲
+  # "躲开"造成的假象。代码保留，默认 0。
+  rank_buffer: 0
 
 universe:
   # 港股通个股已于 2026-10-10 用安全限价单验证（mkcode=9 深HK + 对应 gdzh，委托被接受并可撤）。

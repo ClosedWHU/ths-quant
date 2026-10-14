@@ -128,7 +128,9 @@ def run_backtest(prices: pd.DataFrame,
             dd = cur_equity / peak - 1 if peak > 0 else 0.0
             # 把当前回撤喂给策略，让它能执行熔断降仓。没有这个反馈，
             # 再好的熔断规则也只是写在 yaml 里的装饰品。
-            ctx = {"drawdown": dd, "equity": cur_equity, "peak": peak}
+            # held：当前持仓代码，供策略做排名滞后缓冲（减少边界换手）。
+            ctx = {"drawdown": dd, "equity": cur_equity, "peak": peak,
+                   "held": list(holdings)}
             target = weight_fn(d, hist, ctx) or {}
             target = {c: w for c, w in target.items() if c in codes and w > 0}
             tw_sum = sum(target.values())

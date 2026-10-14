@@ -88,6 +88,16 @@ class RotationStrategy:
     defensive_weight: float = 1.0  # 风控关闭时防御资产总仓位
     breaker: Breaker = field(default_factory=Breaker)
     use_breaker: bool = True
+    # —— 换手与跨资产过滤 ——
+    # 排名滞后缓冲：已持仓的标的排名跌出 top-k 但仍在 top-(k+buffer) 内就不换，
+    # 只有跌出缓冲带才让位给新上榜者。动量排名在边界附近频繁抖动时，
+    # 每次抖动都是一次双边成本；缓冲带用"名次差"换"换手率"。
+    # 持仓通过 ctx["held"]（代码列表）传入——策略保持无状态纯函数。
+    rank_buffer: int = 0
+    # 跨资产双动量：risk-on 时若风险资产最强动量 ≤ 防御资产（黄金/国债）最强
+    # 动量，本次调仓整体转防御配置。与 mom>0 的现金门槛互补：一个比现金，
+    # 一个比债券——股票"涨得不如债券"时不该硬拿着股票。
+    dual_momentum: bool = False
     # —— 成熟指标过滤器（MyTT，close-only）——
     # RSI 超买过滤默认开启：A/B 回测显示它是唯一在熊/牛两个窗口都改善 Sharpe 与
     # 回撤的过滤，且正是"防追涨"——涨到超买就不追。MACD 趋势是 regime 赌博
@@ -144,8 +154,29 @@ class RotationStrategy:
             out[c] = end / start - 1.0
         return pd.Series(out, dtype=float)
 
+    def _pick_with_buffer(self, ranked: list[str], k: int, held: set[str]) -> list[str]:
+        """排名滞后缓冲选股：持仓跌出 top-k 但仍在 top-(k+buffer) 内就保留。
+
+        绝对动量过滤在调用前已完成（负动量的持仓照样被剔除——缓冲只影响
+        名次边界上的换仓，不放松风控）。返回按动量名次排序的 picks。
+        """
+        if not self.rank_buffer or not held:
+            return ranked[:k]
+        zone = ranked[:k + self.rank_buffer]
+        keep = sorted((c for c in zone if c in held), key=ranked.index)[:k]
+        fill = [c for c in ranked if c not in keep][:k - len(keep)]
+        return sorted(keep + fill, key=ranked.index)
+
     def __call__(self, date: pd.Timestamp, hist: pd.DataFrame, ctx: dict | None = None) -> dict[str, float]:
         on = self.regime_on(hist)
+
+        # 跨资产双动量：股票最强动量跑不赢防御资产 → 本次整体转防御
+        if on and self.dual_momentum:
+            risky_best = self._best_momentum(hist, self.risky, apply_rsi=True)
+            def_best = self._best_momentum(hist, self.defensive, apply_rsi=False)
+            if risky_best <= max(def_best, 0.0):
+                on = False
+
         pool = self.risky if on else self.defensive
         k = self.k if on else self.kd
         total = 1.0 if on else self.defensive_weight
@@ -160,7 +191,8 @@ class RotationStrategy:
             return {}
         # 只持有正动量；全负则空仓（risk-on 但全线走弱时不硬接刀）
         mom = mom[mom > 0].sort_values(ascending=False)
-        picks = list(mom.index[:k])
+        held = set((ctx or {}).get("held") or ())
+        picks = self._pick_with_buffer(list(mom.index), k, held)
         if not picks:
             return {}
         if on:
@@ -168,6 +200,11 @@ class RotationStrategy:
             return {c: w for c in picks}
         weights = self._defensive_weights(len(picks), total)
         return {c: w for c, w in zip(picks, weights) if w > 1e-9}
+
+    def _best_momentum(self, hist: pd.DataFrame, codes: list[str], *,
+                       apply_rsi: bool) -> float:
+        mom = self._momentum(hist, codes, apply_rsi=apply_rsi)
+        return float(mom.max()) if not mom.empty else 0.0
 
     def _defensive_weights(self, n: int, total: float) -> list[float]:
         if n <= 0:

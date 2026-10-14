@@ -205,10 +205,14 @@ def run_cycle(*, live: bool, times_note: str) -> int:
         risk_ma=int(s.risk_path("strategy", "risk_ma", default=20)),
         defensive_rsi_filter=bool(s.risk_path("strategy", "defensive_rsi_filter", default=False)),
         defensive_top_weight=float(s.risk_path("strategy", "defensive_top_weight", default=0.8)),
+        rank_buffer=int(s.risk_path("strategy", "rank_buffer", default=0)),
+        dual_momentum=bool(s.risk_path("strategy", "dual_momentum", default=False)),
     )
     if len(hist):
         last_bar = hist.index[-1]
-        target = strat(last_bar, hist, {"drawdown": 0.0})
+        # held：当前持仓喂给策略做排名滞后缓冲（回测引擎同样传法，实盘回测一致）
+        target = strat(last_bar, hist, {"drawdown": 0.0,
+                                        "held": [p.code for p in positions if p.balance > 0]})
     else:
         logger.warning("无历史数据，本轮不产生信号")
         target = {}
