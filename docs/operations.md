@@ -105,3 +105,21 @@ docker compose logs -f app    # 看日志
 ## 下单链路验证
 
 `scripts/validate_orders.py` 用"不可能成交的低价限价单 → 撤单"验证 mkcode/gdzh 配对，覆盖沪/深股票、沪/深 ETF、港股通五种组合，零成交风险。
+
+## 对账与成交确认（自动）
+
+- 每周期开始自动对账：台账当日 live/live-watch 提交 vs 柜台当日委托，差异写进日志与报告"对账提示"节。只提示不自动处置——手工单是合法的，先审计后动手。
+- 提交后轮询成交确认（90s 到终态）；柜台查不到合同号的标 ❓待核（unknown），绝不默认成功或失败——"以为失败实际成功"会导致重复下单。
+- 下单时会话失效自动重绑重试一次，重试前查最近 3 分钟同向活跃委托防双发。
+- 盘中兜底对挂超 10 分钟的卖单撤了按对手价重报（每天每标的限 2 次），卖单一律挂"买一价减两 tick"的可成交限价。
+
+## 评估与审计工具
+
+```powershell
+python scripts/backtest_stats.py            # bootstrap显著性/蒙特卡洛回撤/walk-forward/tearsheet
+python scripts/replay_llm.py --max-dates 4  # LLM 否决层反事实回放（纯规则 vs 规则+LLM）
+```
+
+- `backtest_stats.py` 产出 `var/backtest_stats.json`（周报自动引用）与 `report/tearsheet-*.html`；装了 quantstats 额外出扩展版。
+- `replay_llm.py` 在历史调仓日网格上重放两条决策臂（point-in-time：证据只用当日之前的 bar，教训按日期截断），prompt/response 全量快照到 `var/replay/snapshots/`，断点续跑，汇总在 `var/replay/summary.md`（含被砍标的按置信度分桶的 alpha 校准）。
+- 决策台账 `memory/decisions.jsonl`：每周期自动记录 信号→计划→审核 的权重收缩链与理由，T+5 交易日自动结算相对基准的 alpha；否决质量统计（砍对率、edge 区分度）在 `memory/decision_stats.md`，周报引用。
